@@ -242,6 +242,7 @@ async def test_find():
 async def test_server_login():
     import os
     import server_login as sl
+    from telethon.tl.types import auth as sl_types
     E = main.errors
     world = {"code": "11111", "sent": 0, "password": None, "valid": set()}
 
@@ -258,7 +259,13 @@ async def test_server_login():
 
         async def send_code_request(self, phone):
             world["sent"] += 1
-            return NS(phone_code_hash=f"h{world['sent']}")
+            return NS(phone_code_hash=f"h{world['sent']}", type=sl_types.SentCodeTypeApp(5))
+
+        async def __call__(self, request):                 # "send it another way"
+            if world["sent"] > 2:
+                raise E.SendCodeUnavailableError(None)
+            world["sent"] += 1
+            return NS(phone_code_hash=f"h{world['sent']}", type=sl_types.SentCodeTypeSms(5))
 
         async def sign_in(self, phone=None, code=None, password=None, phone_code_hash=None):
             if password is not None:
@@ -290,13 +297,16 @@ async def test_server_login():
             with tempfile.TemporaryDirectory() as tmp:
                 await step(tmp, "API_ID, API_HASH, TG_PHONE")
                 await step(tmp, "only digits", API_ID="abc", API_HASH="h", TG_PHONE="+998")
-                await step(tmp, "sent a login code", API_ID="1")
+                await step(tmp, "inside Telegram", API_ID="1")
                 await step(tmp, "Waiting for the login code")            # a restart must not ask for another code
                 assert world["sent"] == 1
                 await step(tmp, "wrong", TG_CODE="22222")
                 await step(tmp, "too old", TG_CODE="99999")
                 await step(tmp, "Waiting for the login code")
                 assert world["sent"] == 2
+                await step(tmp, "by SMS", TG_CODE="new")
+                await step(tmp, "inside Telegram")                      # SMS not possible again: falls back
+                assert world["sent"] == 4
                 if two_step:
                     await step(tmp, "two-step", TG_CODE="1 1 1 1 1")
                     await step(tmp, "was wrong", TG_PASSWORD="no")
@@ -307,7 +317,7 @@ async def test_server_login():
                 assert (Path(tmp) / "session.txt").stat().st_mode & 0o077 == 0
                 del os.environ["TG_CODE"]
                 await step(tmp, None)                                    # later restarts stay logged in
-                assert world["sent"] == 2
+                assert world["sent"] == 4
                 world["valid"].clear()                                   # cancelled in Telegram > Devices
                 await step(tmp, "sent a login code")
     finally:

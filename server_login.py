@@ -5,13 +5,30 @@
 3. The login is kept on the server's disk, so TG_CODE and TG_PASSWORD can be deleted afterwards.
 
 Every variable change restarts the service, so progress is kept on the disk between restarts.
+TG_CODE = new asks Telegram for another code, by SMS or a call if Telegram allows it.
 Codes, passwords and phone numbers are never printed.
 """
 import json
 import os
 
-from telethon import TelegramClient, errors
+from telethon import TelegramClient, errors, functions
 from telethon.sessions import StringSession
+
+
+WHERE = {
+    "App": "inside Telegram: open the app where this phone number is logged in, and look in the chat called Telegram "
+           "(blue check mark, maybe in the archive). It is not an SMS",
+    "Sms": "by SMS", "SmsWord": "by SMS (a word)", "SmsPhrase": "by SMS (a phrase)", "FirebaseSms": "by SMS",
+    "Call": "by a phone call that reads the code", "FlashCall": "as a missed call",
+    "MissedCall": "as a missed call: the code is the last digits of the number that called",
+    "EmailCode": "to the login email of this Telegram account", "FragmentSms": "to fragment.com",
+    "SetUpEmailRequired": "nowhere: Telegram wants a login email first (Telegram > Settings > Privacy and Security)",
+}
+
+
+def where(sent):
+    kind = type(sent.type).__name__.removeprefix("SentCodeType")
+    return WHERE.get(kind, f"in an unknown way ({kind})")
 
 
 def private_write(path, text):
@@ -59,10 +76,18 @@ async def server_client(data, make=new_client):
         state.update(changes, session=client.session.save())
         private_write(progress, json.dumps(state))
 
-    async def ask_for_code():
-        sent = await client.send_code_request(phone)
-        keep(hash=sent.phone_code_hash, stage="code", used=code)
-        return "Telegram sent a login code to this account (look in the Telegram app). Put it in the variable TG_CODE."
+    async def ask_for_code(other_way=False):
+        sent = None
+        if other_way and state.get("hash"):
+            try:
+                sent = await client(functions.auth.ResendCodeRequest(phone, state["hash"]))
+            except errors.FloodWaitError:
+                raise
+            except errors.RPCError:
+                pass                                       # no other way left: ask again the normal way
+        sent = sent or await client.send_code_request(phone)
+        keep(hash=sent.phone_code_hash, stage="code", used=code, where=where(sent))
+        return f"Telegram sent a login code {state['where']}. Put it in the variable TG_CODE. No code? Set TG_CODE to: new"
 
     async def finish():
         private_write(done, client.session.save())
@@ -73,10 +98,13 @@ async def server_client(data, make=new_client):
     try:
         await client.connect()
         if state.get("stage") != "password":
-            if not state.get("hash"):
+            if os.getenv("TG_CODE", "").strip().lower() == "new" and state.get("hash"):
+                return None, await ask_for_code(other_way=True)
+            if not state.get("where"):
                 return None, await ask_for_code()
             if not code or code == state.get("used"):
-                return None, "Waiting for the login code. Put the newest code from Telegram in the variable TG_CODE."
+                return None, ("Waiting for the login code. The last one was sent " + state["where"]
+                              + ". Put it in the variable TG_CODE. No code? Set TG_CODE to: new")
             try:
                 await client.sign_in(phone, code, phone_code_hash=state["hash"])
                 return await finish()
