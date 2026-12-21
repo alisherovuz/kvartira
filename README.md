@@ -55,7 +55,10 @@ Take 100 random rows from `listings.csv`, label them by hand (owner / makler) wi
 
 ## Running on LivOps
 
-Start command: `.venv/bin/python -u main.py watch`, with a disk at `/data` and the variable `DATA_DIR=/data`.
-Secret variables, typed only in LivOps: `API_ID`, `API_HASH`, `TG_SESSION`.
-Make `TG_SESSION` on your own computer with `sh start.sh login` (Windows: `start.bat login`).
-Use that key only on the server. `scan` on your computer uses its own separate login.
+Start command: `DATA_DIR=/data .venv/bin/python -u main.py watch`, with a disk at `/data`. No terminal needed:
+
+1. Add the secret variables `API_ID`, `API_HASH` (from https://my.telegram.org) and `TG_PHONE`.
+2. Telegram sends a login code. Add it as `TG_CODE`. With two-step verification, add `TG_PASSWORD` too.
+3. When the log says "Logged in", delete `TG_CODE` and `TG_PASSWORD`.
+
+The log always says what it is waiting for. To cancel the login: Telegram > Settings > Devices > Kvartira server.

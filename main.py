@@ -30,6 +30,7 @@ from telethon.sessions import StringSession
 
 from finder import find
 from parser import normalise, parse
+from server_login import server_client
 
 HERE = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
@@ -312,31 +313,24 @@ async def login():
     await client.disconnect()
 
 
-async def wait_for_keys():
-    """On a server without keys: say what is missing and stay quiet, instead of crashing again and again."""
-    missing = [k for k in ("API_ID", "API_HASH", "TG_SESSION") if not os.getenv(k)]
-    print("Waiting. Add these secret variables in LivOps: " + ", ".join(missing), flush=True)
+async def wait_for_person(message):
+    """Say what is needed and stay quiet, instead of crashing again and again."""
+    print("WAITING: " + message, flush=True)
     while True:
         await asyncio.sleep(3600)
 
 
 async def run(mode, cfg, db):
     load_dotenv(HERE / ".env")
-    server = bool(os.getenv("DATA_DIR"))
-    if server and not all(os.getenv(k) for k in ("API_ID", "API_HASH", "TG_SESSION")):
-        await wait_for_keys()
-    if not os.getenv("API_ID") or not os.getenv("API_HASH"):
-        ask_keys(HERE / ".env")
-    session = StringSession(os.environ["TG_SESSION"]) if server else str(HERE / "account")
-    client = TelegramClient(session, int(os.environ["API_ID"]), os.environ["API_HASH"],
-                            flood_sleep_threshold=120)
-    if server:
-        await client.connect()
-        if not await client.is_user_authorized():
-            print("TG_SESSION no longer works. Make a new one with: python main.py login", flush=True)
-            while True:
-                await asyncio.sleep(3600)
+    if os.getenv("DATA_DIR"):     # on a server
+        client, needed = await server_client(DATA)
+        if needed:
+            await wait_for_person(needed)
     else:
+        if not os.getenv("API_ID") or not os.getenv("API_HASH"):
+            ask_keys(HERE / ".env")
+        client = TelegramClient(str(HERE / "account"), int(os.environ["API_ID"]), os.environ["API_HASH"],
+                                flood_sleep_threshold=120)
         await client.start()      # first run: asks for your phone and the login code here in the terminal
     try:
         if mode == "find":

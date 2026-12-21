@@ -239,10 +239,90 @@ async def test_find():
     print("find: ok")
 
 
+async def test_server_login():
+    import os
+    import server_login as sl
+    E = main.errors
+    world = {"code": "11111", "sent": 0, "password": None, "valid": set()}
+
+    class Client:
+        def __init__(self, session):
+            self.key = session or "key"
+            self.session = NS(save=lambda: self.key)
+
+        async def connect(self): ...
+        async def disconnect(self): ...
+
+        async def is_user_authorized(self):
+            return self.key in world["valid"]
+
+        async def send_code_request(self, phone):
+            world["sent"] += 1
+            return NS(phone_code_hash=f"h{world['sent']}")
+
+        async def sign_in(self, phone=None, code=None, password=None, phone_code_hash=None):
+            if password is not None:
+                if password != world["password"]:
+                    raise E.PasswordHashInvalidError(None)
+            else:
+                assert phone_code_hash == f"h{world['sent']}"
+                if code == "99999":
+                    raise E.PhoneCodeExpiredError(None)
+                if code != world["code"]:
+                    raise E.PhoneCodeInvalidError(None)
+                if world["password"]:
+                    raise E.SessionPasswordNeededError(None)
+            self.key = "in"
+            world["valid"].add("in")
+
+    names = ("API_ID", "API_HASH", "TG_PHONE", "TG_CODE", "TG_PASSWORD", "TG_SESSION")
+    old = {n: os.environ.pop(n, None) for n in names}
+
+    async def step(tmp, want, **env):                     # one restart of the service with changed variables
+        os.environ.update(env)
+        client, message = await sl.server_client(Path(tmp), Client)
+        assert (client is not None) if want is None else want in (message or ""), (want, message)
+    try:
+        for two_step in (False, True):
+            for n in names:
+                os.environ.pop(n, None)
+            world.update(sent=0, password="pw" if two_step else None, valid=set())
+            with tempfile.TemporaryDirectory() as tmp:
+                await step(tmp, "API_ID, API_HASH, TG_PHONE")
+                await step(tmp, "only digits", API_ID="abc", API_HASH="h", TG_PHONE="+998")
+                await step(tmp, "sent a login code", API_ID="1")
+                await step(tmp, "Waiting for the login code")            # a restart must not ask for another code
+                assert world["sent"] == 1
+                await step(tmp, "wrong", TG_CODE="22222")
+                await step(tmp, "too old", TG_CODE="99999")
+                await step(tmp, "Waiting for the login code")
+                assert world["sent"] == 2
+                if two_step:
+                    await step(tmp, "two-step", TG_CODE="1 1 1 1 1")
+                    await step(tmp, "was wrong", TG_PASSWORD="no")
+                    await step(tmp, None, TG_PASSWORD="pw")
+                else:
+                    await step(tmp, None, TG_CODE="11111")
+                assert not (Path(tmp) / "login.json").exists()
+                assert (Path(tmp) / "session.txt").stat().st_mode & 0o077 == 0
+                del os.environ["TG_CODE"]
+                await step(tmp, None)                                    # later restarts stay logged in
+                assert world["sent"] == 2
+                world["valid"].clear()                                   # cancelled in Telegram > Devices
+                await step(tmp, "sent a login code")
+    finally:
+        for n in names:
+            os.environ.pop(n, None)
+            if old[n] is not None:
+                os.environ[n] = old[n]
+    print("server login: ok")
+
+
 if __name__ == "__main__":
     wrong = test_parser()
     asyncio.run(test_flow())
     asyncio.run(test_flood())
     asyncio.run(test_find())
+    asyncio.run(test_server_login())
     test_ranking()
     raise SystemExit(bool(wrong))

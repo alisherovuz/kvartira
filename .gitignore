@@ -4,3 +4,5 @@ listings.*
 __pycache__/
 channels_found.csv
 .venv/
+session.txt
+login.json
