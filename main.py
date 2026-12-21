@@ -29,12 +29,13 @@ from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 
 from finder import find
-from parser import normalise, parse
+from parser import contact, landmark, normalise, parse
 from server_login import server_client
 
 HERE = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
 DB_FILE = DATA / "listings.db"
+PARSER_VERSION = 2             # raise it when parser.py changes: saved posts are then read again
 FIELDS = ["channel", "msg_id", "posted", "link", "text", "fingerprint", "district", "rooms", "floor",
           "price_uzs", "price_text", "per_person", "shared", "phones", "audience", "fee_mentioned", "claims_owner"]
 
@@ -45,9 +46,30 @@ def open_db(path=DB_FILE):
     db.row_factory = sqlite3.Row
     db.execute(f"CREATE TABLE IF NOT EXISTS listings ({', '.join(FIELDS)}, sent INTEGER DEFAULT 0,"
                " PRIMARY KEY (channel, msg_id))")
+    db.execute("CREATE TABLE IF NOT EXISTS settings (key PRIMARY KEY, value)")
     db.execute("CREATE TABLE IF NOT EXISTS tally (channel PRIMARY KEY, posts INTEGER, rentals INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS progress (channel PRIMARY KEY, last_id INTEGER)")
     return db
+
+
+def changed(db, key, value):
+    """True when a setting is different from the last run. Remembers the new one."""
+    value = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    old = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+    db.commit()
+    return not old or old["value"] != value
+
+
+def read_again(db, usd_rate):
+    """Applies new parser rules or a new dollar rate to the posts that are already saved."""
+    rows = db.execute("SELECT * FROM listings").fetchall()
+    for r in rows:
+        db.execute("DELETE FROM listings WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
+        if save(db, r["channel"], r["msg_id"], r["posted"], r["link"], r["text"], usd_rate) is None and r["sent"]:
+            db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
+    db.commit()
+    return len(rows)
 
 
 def save(db, channel, msg_id, posted, link, text, usd_rate):
@@ -103,20 +125,24 @@ def judge(row, counts, makler_from=3):
 
 
 # ---------- filter ----------
-def matches(row, f):
+def matches(row, f, usd_rate):
     """True = fits, None = something important is missing, False = does not fit."""
     if f["whole_flat_only"] and (row["per_person"] or row["shared"]):
         return False
-    if f["districts"] and row["district"] and row["district"] not in f["districts"]:
+    district = row["district"] or landmark(row["text"])
+    if f["districts"] and district and district not in f["districts"]:
+        return False
+    if f["districts"] and not district and f["skip_unknown_district"]:
         return False
     if f["rooms"] and row["rooms"] and row["rooms"] not in f["rooms"]:
         return False
-    if row["price_uzs"] and not f["price_min"] <= row["price_uzs"] <= f["price_max"]:
+    if row["price_uzs"] and not (
+            f["price_min_usd"] * usd_rate * 0.995 <= row["price_uzs"] <= f["price_max_usd"] * usd_rate * 1.005):
         return False
     audience = json.loads(row["audience"])
     if f["for_whom"] and audience and f["for_whom"] not in audience:
         return False
-    missing = (f["districts"] and not row["district"]) or (f["rooms"] and not row["rooms"]) or not row["price_uzs"]
+    missing = (f["districts"] and not district) or (f["rooms"] and not row["rooms"]) or not row["price_uzs"]
     return None if missing else True
 
 
@@ -134,7 +160,7 @@ def results(db, cfg, only_new=False):
     for row in everything:
         if row["posted"] < since or (only_new and row["sent"]):
             continue
-        fit = matches(row, cfg["filter"])
+        fit = matches(row, cfg["filter"], cfg["scan"]["usd_rate"])
         if fit is False:
             continue
         label, why = judge(row, counts, cfg["scan"]["makler_from"])
@@ -147,16 +173,42 @@ def results(db, cfg, only_new=False):
     return sorted(chosen, key=lambda c: (c[1] is None, order[c[2]]))
 
 
-def card(row, fit, label, why):
-    price = f"{row['price_uzs']:,}".replace(",", " ") + " so'm" if row["price_uzs"] else "price not found"
+def background(row, everything):
+    """What the other saved posts say about this flat: how old it is, how often posted, is the price normal."""
+    phones = set(json.loads(row["phones"]))
+    same = [r for r in everything if r["fingerprint"] == row["fingerprint"]
+            or (phones & set(json.loads(r["phones"])) and same_flat(r, row))]
+    notes = []
+    first = min((r["posted"] for r in same), default=row["posted"])
+    if first[:10] < row["posted"][:10]:
+        notes.append(f"🕒 first seen {first[:10]}: ask if it is still free")
+    if len(same) > 1:
+        notes.append(f"🔁 posted {len(same)} times in {len({r['channel'] for r in same})} channels")
+    prices = [r["price_uzs"] for r in everything if r["price_uzs"] and r["rooms"] and r["rooms"] == row["rooms"]
+              and r["district"] and r["district"] == row["district"] and not r["per_person"] and not r["shared"]]
+    if len(prices) >= 8 and row["price_uzs"]:
+        usual = statistics.median(prices)
+        if row["price_uzs"] < 0.6 * usual:
+            notes.append("⚠️ much cheaper than similar flats: never pay before you see it")
+    return notes
+
+
+def card(row, fit, label, why, usd_rate, everything=()):
+    price = "price not found"
+    if row["price_uzs"]:
+        price = f"{row['price_uzs']:,}".replace(",", " ") + f" so'm (about ${row['price_uzs'] / usd_rate:.0f})"
+    place = row["district"] or (f"{landmark(row['text'])}, from a landmark" if landmark(row["text"]) else "district not found")
+    audience = json.loads(row["audience"])
     if row["per_person"]:
         price += " (per person)"
     badge = {"owner": "🟢 likely owner", "unclear": "🟡 unclear", "makler": "🔴 likely makler"}[label]
     return "\n".join([
-        f"🏠 {row['district'] or 'district not found'} · {row['rooms'] or '?'} rooms · floor {row['floor'] or '?'}",
+        f"🏠 {place} · {row['rooms'] or '?'} rooms · floor {row['floor'] or '?'}",
         f"💵 {price}",
         f"{badge} ({why})",
-        f"📞 {', '.join(json.loads(row['phones'])) or 'see post'}",
+        f"📞 {', '.join(json.loads(row['phones'])) or contact(row['text']) or 'see post'}",
+        *([f"👥 mentions: {', '.join(audience)}"] if audience else []),
+        *background(row, everything),
         *(["⚠️ some details are missing, open the post"] if fit is None else []),
         f"{row['posted'][:10]} · {row['link']}"])
 
@@ -207,12 +259,60 @@ async def read_all(client, db, cfg, quiet=False):
     return total
 
 
-async def deliver(client, db, found, limit):
+async def still_there(client, db, found, limit):
+    """Drops posts that were deleted, or edited to say the flat is taken. Checks only as many as will be sent."""
+    good, gone = [], 0
+    for item in found:
+        if len(good) == limit:
+            good.append(item)                             # over the limit: kept in the list, not checked
+            continue
+        if len(good) > limit:
+            good.append(item)
+            continue
+        row = item[0]
+        try:
+            m = await client.get_messages(int(row["channel"]) if row["channel"].lstrip("-").isdigit()
+                                          else row["channel"], ids=row["msg_id"])
+        except (ValueError, ConnectionError, errors.RPCError):
+            good.append(item)                             # could not check: better to show it
+            continue
+        if m is None or parse(m.raw_text or row["text"]).skip:
+            db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (row["channel"], row["msg_id"]))
+            gone += 1
+        else:
+            good.append(item)
+        await asyncio.sleep(0.5)
+    db.commit()
+    return good, gone
+
+
+async def deliver(client, db, found, limit, usd_rate):
+    everything = db.execute("SELECT * FROM listings").fetchall()
     for item in found[:limit]:
-        await client.send_message("me", card(*item), link_preview=False)
+        await client.send_message("me", card(*item, usd_rate, everything), link_preview=False)
         db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (item[0]["channel"], item[0]["msg_id"]))
         db.commit()
         await asyncio.sleep(1)
+
+
+def explain(db, cfg):
+    """Counts only: why posts did or did not fit the search."""
+    f, rate = cfg["filter"], cfg["scan"]["usd_rate"]
+    rows = db.execute("SELECT * FROM listings").fetchall()
+    counts = flats_per_phone(rows)
+    here = [r for r in rows if not f["districts"] or (r["district"] or landmark(r["text"])) in f["districts"]]
+    size = [r for r in here if not f["rooms"] or r["rooms"] in f["rooms"]]
+    whole = [r for r in size if not r["per_person"] and not r["shared"]]
+    fits = [r for r in rows if matches(r, f, rate) is not False]
+    prices = sorted(r["price_uzs"] / rate for r in whole if r["price_uzs"])
+    print(f"In the district: {len(here)} posts, {sum(1 for r in here if not r['district'])} of them only from a landmark")
+    print(f"With the right rooms: {len(size)}, whole flat: {len(whole)}")
+    if prices:
+        q = statistics.quantiles(prices, n=4) if len(prices) > 1 else prices * 3
+        print(f"Their price: quarter below ${q[0]:.0f}, middle ${q[1]:.0f}, quarter above ${q[2]:.0f} ({len(prices)} posts)")
+    labels = Counter(judge(r, counts, cfg["scan"]["makler_from"])[0] for r in fits)
+    print(f"Posts that fit, with reposts: owner {labels['owner']}, unclear {labels['unclear']},"
+          f" makler {labels['makler']} (maklers hidden: {f['hide_maklers']})")
 
 
 def summary(db, cfg):
@@ -336,11 +436,29 @@ async def run(mode, cfg, db):
         if mode == "find":
             await find(client, cfg, HERE / "channels_found.csv")
             return
+        rate = cfg["scan"]["usd_rate"]
+        if changed(db, "parser", [PARSER_VERSION, rate]):
+            print(f"New rules or dollar rate: read {read_again(db, rate)} saved posts again")
+        new_search = changed(db, "filter", cfg["filter"])
+        if new_search:
+            db.execute("UPDATE listings SET sent = 0")      # a flat skipped by the old search may fit the new one
+            db.commit()
         print("Reading channels...")
         await read_all(client, db, cfg)
         found = results(db, cfg, only_new=True)
         print(f"\n{len(found)} matching flats")
-        await deliver(client, db, found, cfg["scan"]["send_limit"])
+        if new_search:
+            explain(db, cfg)
+        found, gone = await still_there(client, db, found, cfg["scan"]["send_limit"])
+        print(f"{gone} of them were deleted or already rented")
+        if new_search:
+            f = cfg["filter"]
+            count = Counter(c[2] for c in found)
+            await client.send_message("me", "🔎 New search: " + ", ".join(f["districts"] or ["all districts"])
+                                      + f" · {'/'.join(map(str, f['rooms'])) or 'any'} rooms"
+                                      + f" · ${f['price_min_usd']}-{f['price_max_usd']}\nFound {len(found)} flats: 🟢 "
+                                      + f"{count['owner']} · 🟡 {count['unclear']} · 🔴 {count['makler']}", link_preview=False)
+        await deliver(client, db, found, cfg["scan"]["send_limit"], rate)
         print(f"Sent {min(len(found), cfg['scan']['send_limit'])} to your Saved Messages")
         summary(db, cfg)
         if mode == "watch":       # from now on only new posts: do not send the rest of the first batch bit by bit
@@ -353,7 +471,7 @@ async def run(mode, cfg, db):
             await read_all(client, db, cfg, quiet=True)
             found = results(db, cfg, only_new=True)
             print(f"{datetime.now():%H:%M} {len(found)} new matches")
-            await deliver(client, db, found, cfg["scan"]["send_limit"])
+            await deliver(client, db, found, cfg["scan"]["send_limit"], rate)
     finally:
         await client.disconnect()
 

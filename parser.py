@@ -14,7 +14,7 @@ DISTRICTS = {
     "Mirzo Ulug'bek": r"(?:mirzo|\bm)[\s\-.]*ulu[gq]'?\s?bek|м\.?\s?улугбек|мирзо[\s\-]*улу[гғ]бек|м[\s\-/]*у(?:лугбек)?\s*район",
     "Olmazor": r"olmazor|almazar|олмазор|алмазар",
     "Sergeli": r"serg[ie]li|sirg'?ali|серг[еи]ли|сергелийск|сирғали",
-    "Shayxontohur": r"sha[yi](?:x|h|kh)[ao]n?t[ao](?:x|h|kh)[uo]r|ша[йи][хҳ][ао]нт[ао][хҳ]ур",
+    "Shayxontohur": r"sha[yi](?:x|h|kh)[ao]n?t[ao](?:x|h|kh)?[uoi]r|ша[йи][хҳ][ао]н?т[ао][хҳ]?[уи]р",
     "Uchtepa": r"uch[\s\-]?tepa|учтеп",
     "Yakkasaroy": r"yakkasar[oa]y|яккасар[ао]й",
     "Yangihayot": r"yangi\s?hayot|янги\s?[хҳ]а[её]т",
@@ -22,6 +22,14 @@ DISTRICTS = {
     "Yunusobod": r"yunus[ao]b[ao]d|юнус[ао]б[ао]д",
 }
 DISTRICTS = {k: re.compile(v) for k, v in DISTRICTS.items()}
+
+# Well known places, used only when a post names no district. A place can be near a border, so it is a hint.
+LANDMARKS = {
+    "Shayxontohur": re.compile(
+        r"chors?u\b|чорсу|samar[qk]and\s*darvoza|самар[қк]анд\s*дарвоза|g'?afur\s*g'?ulom|[ғг]афур\s*[ғг]ул[оя]м|tinchlik|тинчлик"
+        r"|xalqlar\s*do'?stligi|дружб\w*\s*народов|milliy\s*bog|милли[йи]\s*бо[ғг]|ko'?kcha|к[ўу]кча|sebzor|себзор|labzak|лабзак"
+        r"|tashkent\s*city|toshkent\s*siti|ташкент\s*сити|ibn\s*sino|ибн\s*сино"),
+}
 
 OPERATORS = "20|33|50|55|61|62|65|66|67|69|70|71|73|74|75|76|77|78|79|87|88|90|91|93|94|95|97|98|99"
 PHONE = re.compile(
@@ -56,6 +64,8 @@ RE_SKIP = {
         r"(?:kvartira|uy|xona|joy|квартира|уй)\s*(?:kerak|керак)\b(?!\s*(?:bo'?lsa|бўлса|булса))"
         r"|izlayap|qidiryap|qidirayap|излаяп|қидир|кидиряп|\bсниму\b|ищу\s|ищем\s"),
     "sale": re.compile(r"sotiladi|sotuvda|сотилади|прода[её]т|продам|ipoteka|ипотек"),
+    "rented": re.compile(r"ijaraga\s*berildi\b|ижарага\s*берилди\b|topshirildi\b|топширилди\b|band\s*bo'?ldi|банд\s*б[ўу]лди"
+                         r"|квартира\s*сдана|уже\s*сдан|\bсдали\b"),
     "daily": re.compile(r"kunlik|sutkalik|кунлик|суткал|посуточ|на\s*сутки|суточн"),
 }
 RE_RENT = re.compile(r"ijara|ижара|arenda|аренд|сда[юёме]|сдаётся|beriladi|берилади|kvartira|квартир|xona|хона|комнат"
@@ -115,6 +125,23 @@ def normalise(text: str) -> str:
     text = re.sub("[\u02bb\u02bc\u2018\u2019\u0060\u00b4]", "'", text)
     text = text.replace("\u00a0", " ").lower()
     return re.sub(r"[*_~]+", "", text)
+
+
+def landmark(text: str) -> str | None:
+    """The district of a well known place in the text, if it points to exactly one district."""
+    t = normalise(text)
+    hits = [name for name, rx in LANDMARKS.items() if rx.search(t)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def contact(text: str) -> str | None:
+    """The @username to write to, skipping the channel's own "place an ad" lines."""
+    for line in normalise(text).splitlines():
+        if not re.search(r"e'?lon|kanal|reklama|guruh|obuna|эълон|канал|реклам|объявл|группа|гурух|bot\b", line):
+            m = re.search(r"(?<![\w/.])@([a-z]\w{4,31})", line)
+            if m:
+                return "@" + m[1]
+    return None
 
 
 def _num(raw: str) -> float:

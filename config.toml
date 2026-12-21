@@ -2,13 +2,14 @@
 [filter]
 # Names must be spelled like this: Bektemir, Chilonzor, Mirobod, Mirzo Ulug'bek, Olmazor, Sergeli,
 # Shayxontohur, Uchtepa, Yakkasaroy, Yangihayot, Yashnobod, Yunusobod.   Empty [] = all districts.
-districts = []
-rooms = []                  # for example [1, 2].   Empty [] = any
-price_min = 4_000_000       # so'm per month
-price_max = 6_000_000
+districts = ["Shayxontohur"]
+rooms = [2]                 # for example [1, 2].   Empty [] = any
+price_min_usd = 300         # per month. Posts in so'm are compared through usd_rate
+price_max_usd = 500
 whole_flat_only = true      # false = also show shared rooms and per-person prices
 for_whom = ""               # "family", "girls", "boys", "students", "foreigners" or "" for any
 hide_maklers = true         # false = show them too, marked red
+skip_unknown_district = true  # true = when a post names no district and no known place, leave it out
 
 # ---- Finding channels: "python main.py find" ----
 [find]
@@ -34,7 +35,7 @@ days = 10
 check_every_minutes = 5     # for "watch"
 max_posts_per_channel = 1500
 send_limit = 30             # most messages sent to you in one go
-usd_rate = 12_700           # so'm for 1 dollar, update it
+usd_rate = 12_071           # so'm for 1 dollar, update it
 makler_from = 3             # same number on this many different flats = makler
 
 # Public channel or group names without @. For a private one you already joined, use its numeric id in quotes.
@@ -65,6 +66,5 @@ channels = [
   "tashkentkvartiraarenda",
   "kvartira_dom_arenda",
   "Arenda_kvartira_Toshkent_Makler",
-  "Iqtisodchi_kvartira",
   "arendatashkent_uz",
 ]

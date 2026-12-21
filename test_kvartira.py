@@ -44,6 +44,8 @@ CASES = [
     ("Kvartira ijaraga Yunusobod 2 xona narxi 4.5 mln. Kunlik emas! 901112233", dict(skip=None, rooms=2)),
     ("Сдаю 2х комнатную, Мирабад, 450$, не продается, 901112233", dict(skip=None, district="Mirobod")),
     ("Kvartira ijaraga Chilonzor 2 xona 5mln, makler emasman, lift bor 901112233", dict(fee_mentioned=False)),
+    ("Kvartira ijaraga berildi, rahmat. Chilonzor 2 xona", dict(skip="rented")),
+    ("Kvartira ijaraga beriladi. Chilonzor 2 xona", dict(skip=None)),
     ("Kvartira kunlik ijaraga, sotilmaydi, 300 000", dict(skip="daily")),
     ("Ikki xonali kvartira ijaraga Chilonzor 400$ 901112233", dict(rooms=2)),
     ("Сдаётся двухкомнатная квартира, Чиланзар, 3 этаж из 9, 300 уе", dict(rooms=2, floor="3/9")),
@@ -58,7 +60,7 @@ SPELLINGS = {
     "Mirobod": "Mirobod|Mirabad|Миробод|Мирабадский",
     "Mirzo Ulug'bek": "Mirzo Ulug‘bek|Mirzo Ulugbek|M.Ulug'bek|Мирзо-Улугбекский|Мирзо Улуғбек|М.Улугбек",
     "Olmazor": "Olmazor|Almazar|Олмазор|Алмазарский", "Sergeli": "Sergeli|Sirg‘ali|Сергели|Сергелийский|Сирғали",
-    "Shayxontohur": "Shayxontohur|Shayhontohur|Shayxontoxur|Шайхантахурский|Шайхонтоҳур",
+    "Shayxontohur": "Shayxontohur|Shayhontohur|Shayxantaur|Shayxontaxur|Шайхантохир|Шайхантаурский|Шайхонтохур|Shayxontoxur|Шайхантахурский|Шайхонтоҳур",
     "Uchtepa": "Uchtepa|Учтепинский|Учтепа", "Yakkasaroy": "Yakkasaroy|Yakkasaray|Яккасарайский|Яккасарой",
     "Yangihayot": "Yangihayot|Yangi hayot|Янги ҳаёт|Янгихаёт", "Yashnobod": "Yashnobod|Yashnabad|Яшнабадский|Яшнобод",
     "Yunusobod": "Yunusobod|Yunusabad|Юнусабадский|Юнусобод",
@@ -98,6 +100,9 @@ class FakeClient:
             if m.id > min_id:
                 yield m
 
+    async def get_messages(self, name, ids):
+        return next((m for m in self.posts[name] if m.id == ids), None)
+
     async def send_message(self, to, text, link_preview=False):
         assert to == "me"
         self.sent.append(text)
@@ -122,14 +127,17 @@ async def test_flow():
     }
     cfg = tomllib.loads((main.HERE / "config.toml").read_text(encoding="utf-8"))
     cfg["scan"]["channels"] = ["a", "missing", "b"]
-    cfg["filter"].update(districts=["Chilonzor", "Yunusobod"], rooms=[2])
+    cfg["filter"].update(districts=["Chilonzor", "Yunusobod"], rooms=[2], price_min_usd=300, price_max_usd=500,
+                         skip_unknown_district=False, hide_maklers=True)
     with tempfile.TemporaryDirectory() as tmp:
         db, client = main.open_db(Path(tmp) / "t.db"), FakeClient(posts)
         await main.read_all(client, db, cfg, quiet=True)
         found = main.results(db, cfg, only_new=True)
         # owner flat once (repost merged), 3-flat number hidden, unknown district kept but last
         assert [(f[2], f[1]) for f in found] == [("owner", True), ("unclear", None)], [(f[2], f[1]) for f in found]
-        await main.deliver(client, db, found, 30)
+        found, gone = await main.still_there(client, db, found, 30)
+        assert (len(found), gone) == (2, 0)
+        await main.deliver(client, db, found, 30, 12_071)
         assert len(client.sent) == 2
         assert db.execute("SELECT count(*) FROM listings").fetchone()[0] == 6      # 30-day-old post not read
         # a second round must not send the same flat again, even as a repost
@@ -137,6 +145,23 @@ async def test_flow():
         await main.read_all(client, db, cfg, quiet=True)
         again = main.results(db, cfg, only_new=True)
         assert again == [], f"sent again: {[a[0]['link'] for a in again]}"
+        # a new search looks at saved posts again; a deleted post is not sent
+        cfg["filter"].update(districts=["Shayxontohur"], skip_unknown_district=True)
+        posts["b"] += [post(20, "Ijaraga kvartira 2 xona, Chorsu metro yonida, 400$, 93 555 00 05", days=0),
+                       post(21, "Ijaraga kvartira Shayxantaur 2 xona 450$ egasidan 93 666 00 06", days=0),
+                       post(22, "Ijaraga kvartira Shayxontohur 2 xona 350$ 93 777 00 07", days=0),
+                       post(23, "Ijaraga kvartira Shayxontohur 2 xona 900$ 93 888 00 08", days=0)]
+        await main.read_all(client, db, cfg, quiet=True)
+        assert main.changed(db, "filter", cfg["filter"]) and not main.changed(db, "filter", cfg["filter"])
+        main.explain(db, cfg)
+        posts["b"] = [m for m in posts["b"] if m.id != 22]
+        found, gone = await main.still_there(client, db, main.results(db, cfg, only_new=True), 30)
+        assert ({f[0]["msg_id"] for f in found}, gone) == ({20, 21}, 1), ([f[0]["msg_id"] for f in found], gone)
+        assert found[0][0]["msg_id"] == 21                                             # the likely owner first
+        print(main.card(*found[1], 12_071, db.execute("SELECT * FROM listings").fetchall()))
+        before = db.execute("SELECT count(*), sum(sent) FROM listings").fetchone()
+        main.read_again(db, 12_071)
+        assert tuple(before) == tuple(db.execute("SELECT count(*), sum(sent) FROM listings").fetchone())
         main.export(db, cfg, mask=True, path=Path(tmp) / "m.csv")
         masked = (Path(tmp) / "m.csv").read_text(encoding="utf-8-sig")
         assert "901110001" not in masked and "902220002" not in masked
