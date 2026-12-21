@@ -1,0 +1,6 @@
+.env
+*.session*
+listings.*
+__pycache__/
+channels_found.csv
+.venv/

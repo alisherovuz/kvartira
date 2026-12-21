@@ -1,0 +1,70 @@
+# ---- What you are looking for ----
+[filter]
+# Names must be spelled like this: Bektemir, Chilonzor, Mirobod, Mirzo Ulug'bek, Olmazor, Sergeli,
+# Shayxontohur, Uchtepa, Yakkasaroy, Yangihayot, Yashnobod, Yunusobod.   Empty [] = all districts.
+districts = []
+rooms = []                  # for example [1, 2].   Empty [] = any
+price_min = 4_000_000       # so'm per month
+price_max = 6_000_000
+whole_flat_only = true      # false = also show shared rooms and per-person prices
+for_whom = ""               # "family", "girls", "boys", "students", "foreigners" or "" for any
+hide_maklers = true         # false = show them too, marked red
+
+# ---- Finding channels: "python main.py find" ----
+[find]
+min_members = 2_000
+min_posts_per_day = 2
+min_views_share = 0.01      # a normal post must be seen by at least 1% of the members, or the members are not real readers
+max_reposts = 0.5           # more than half reposted from elsewhere = a copy channel
+max_channels = 120
+search = ["kvartira toshkent", "kvartira ijara", "ijaraga kvartira", "maklersiz kvartira", "bez makler kvartira",
+          "talabalar kvartira", "arenda toshkent", "аренда ташкент", "аренда квартир ташкент", "квартира ташкент"]
+# Checked together with the [scan] channels below.
+candidates = [
+  "Studentlarga_kvartira_bezmakler", "Maklersiztop_Toshkent_ijara", "Tashkent_Arenda_Makler",
+  "Arenda_kvartira_Toshkent_Makler", "arenda_ijara_domlar", "Kvartira", "nejiloy", "Kvartira_Toshkent_Arenda_Makler",
+  "Kvartira_Arenda_Toshkent", "arenda_kvartira_ijaraga_makler", "ijara_arenda_kvartiraa1", "arenda_bor_uz",
+  "bez_makler_kvartira_arenda_ijara", "Toshkent_Kvartira_Arenda_Makler", "aronoffhouse1",
+  "kvartira_arenda_ijara_toshkent", "tashkent_kvartira_arenda_makler",
+]
+
+# ---- Where and how to read ----
+[scan]
+days = 10
+check_every_minutes = 5     # for "watch"
+max_posts_per_channel = 1500
+send_limit = 30             # most messages sent to you in one go
+usd_rate = 12_700           # so'm for 1 dollar, update it
+makler_from = 3             # same number on this many different flats = makler
+
+# Public channel or group names without @. For a private one you already joined, use its numeric id in quotes.
+channels = [
+  # Best
+  "Studentlarga_kvartira_bezmakler",
+  "tashkent_kvartira_arenda_makler",
+  "arentash",
+  "bez_makler_kvartira_arenda_ijara",
+  "arenda_kvartira_makler_ijara",
+  "Maklersiz",
+  # Active groups
+  "kvartira_uy_ijara",
+  "Talabalargakvartira_ijara",
+  "bezmakler_kvartiri",
+  "Chilonzor_Bezmakler_kvartira",
+  "Studentlarga_kvartiraN1",
+  "Bezmakler_kvartira_ijara_uylar",
+  "Toshkent_Bezmakler_kvartira_uy",
+  "Toshkent_kvartira_arzon_uylar",
+  "Toshkent_arzon_kvartira_ijara_uy",
+  "Toshkent_Ijara_Kvartira_Uyla",
+  "Talabalarga_oilaga_Maklersiz_Kv",
+  "Toshkent_arzon_kvartira_ijarasi",
+  # Check first
+  "kvartira",
+  "Maklersiztop_Toshkent_ijara",
+  "tashkentkvartiraarenda",
+  "kvartira_dom_arenda",
+  "Arenda_kvartira_Toshkent_Makler",
+  "Iqtisodchi_kvartira",
+  "arendatashkent_uz",
+]

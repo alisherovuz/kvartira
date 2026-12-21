@@ -1,0 +1,388 @@
+"""Tashkent apartment finder: reads Telegram channels with your own account.
+
+  python main.py scan            read the last N days, send matches to Saved Messages
+  python main.py watch           keep running, send new matches as they appear
+  python main.py find            search for channels and measure size, activity and real views
+  python main.py channels        rank your channels by quality, to choose which to keep
+  python main.py login           make the login key for a server (run on your own computer)
+  python main.py export          save everything to listings.csv
+  python main.py export --mask   same, with phone numbers hidden (for a report)
+"""
+import asyncio
+import csv
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import statistics
+import sys
+import tomllib
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from getpass import getpass
+from pathlib import Path
+
+from dotenv import load_dotenv
+from telethon import TelegramClient, errors
+from telethon.sessions import StringSession
+
+from finder import find
+from parser import normalise, parse
+
+HERE = Path(__file__).parent
+DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
+DB_FILE = DATA / "listings.db"
+FIELDS = ["channel", "msg_id", "posted", "link", "text", "fingerprint", "district", "rooms", "floor",
+          "price_uzs", "price_text", "per_person", "shared", "phones", "audience", "fee_mentioned", "claims_owner"]
+
+
+# ---------- storage ----------
+def open_db(path=DB_FILE):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.execute(f"CREATE TABLE IF NOT EXISTS listings ({', '.join(FIELDS)}, sent INTEGER DEFAULT 0,"
+               " PRIMARY KEY (channel, msg_id))")
+    db.execute("CREATE TABLE IF NOT EXISTS tally (channel PRIMARY KEY, posts INTEGER, rentals INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS progress (channel PRIMARY KEY, last_id INTEGER)")
+    return db
+
+
+def save(db, channel, msg_id, posted, link, text, usd_rate):
+    """Stores one post. Returns the reason if it is not a rental offer."""
+    p = parse(text, usd_rate)
+    if p.skip:
+        return p.skip
+    words = "".join(ch for ch in normalise(text) if ch.isalnum())
+    db.execute(f"INSERT OR IGNORE INTO listings ({', '.join(FIELDS)}) VALUES ({', '.join('?' * len(FIELDS))})",
+               (channel, msg_id, posted, link, text, hashlib.sha1(words.encode()).hexdigest(), p.district, p.rooms,
+                p.floor, p.price_uzs, p.price_text, p.per_person, p.shared, json.dumps(p.phones),
+                json.dumps(p.audience), p.fee_mentioned, p.claims_owner))
+    return None
+
+
+# ---------- same flat? makler? ----------
+def same_flat(a, b):
+    if a["fingerprint"] == b["fingerprint"]:
+        return True
+    for key in ("district", "rooms", "floor"):
+        if a[key] and b[key] and a[key] != b[key]:
+            return False
+    if a["floor"] and b["floor"]:
+        return True
+    if a["price_uzs"] and b["price_uzs"]:
+        return abs(a["price_uzs"] - b["price_uzs"]) <= 0.15 * max(a["price_uzs"], b["price_uzs"])
+    return True
+
+
+def flats_per_phone(rows):
+    """How many different flats each phone number has advertised, over all channels."""
+    groups = defaultdict(list)
+    for r in rows:
+        for phone in json.loads(r["phones"]):
+            if not any(same_flat(r, other) for other in groups[phone]):
+                groups[phone].append(r)
+    return {phone: len(flats) for phone, flats in groups.items()}
+
+
+def judge(row, counts, makler_from=3):
+    """Returns (label, reason). The word 'maklersiz' alone never makes a post 'owner'."""
+    phones = json.loads(row["phones"])
+    most = max((counts.get(p, 1) for p in phones), default=0)
+    if row["fee_mentioned"]:
+        return "makler", "post mentions a fee"
+    if most >= makler_from:
+        return "makler", f"same number on {most} different flats"
+    if not phones:
+        return "unclear", "no phone number in the post"
+    if most == 1 and row["claims_owner"]:
+        return "owner", "number seen on 1 flat, post says owner/no makler"
+    return "unclear", f"number seen on {most} flat{'s' if most > 1 else ''}"
+
+
+# ---------- filter ----------
+def matches(row, f):
+    """True = fits, None = something important is missing, False = does not fit."""
+    if f["whole_flat_only"] and (row["per_person"] or row["shared"]):
+        return False
+    if f["districts"] and row["district"] and row["district"] not in f["districts"]:
+        return False
+    if f["rooms"] and row["rooms"] and row["rooms"] not in f["rooms"]:
+        return False
+    if row["price_uzs"] and not f["price_min"] <= row["price_uzs"] <= f["price_max"]:
+        return False
+    audience = json.loads(row["audience"])
+    if f["for_whom"] and audience and f["for_whom"] not in audience:
+        return False
+    missing = (f["districts"] and not row["district"]) or (f["rooms"] and not row["rooms"]) or not row["price_uzs"]
+    return None if missing else True
+
+
+def results(db, cfg, only_new=False):
+    since = (datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])).isoformat()
+    everything = db.execute("SELECT * FROM listings ORDER BY posted DESC").fetchall()
+    counts = flats_per_phone(everything)
+    chosen = []
+    already = [r for r in everything if only_new and r["sent"]]
+
+    def repeats(a, b):
+        return a["fingerprint"] == b["fingerprint"] or (
+            set(json.loads(a["phones"])) & set(json.loads(b["phones"])) and same_flat(a, b))
+
+    for row in everything:
+        if row["posted"] < since or (only_new and row["sent"]):
+            continue
+        fit = matches(row, cfg["filter"])
+        if fit is False:
+            continue
+        label, why = judge(row, counts, cfg["scan"]["makler_from"])
+        if label == "makler" and cfg["filter"]["hide_maklers"]:
+            continue
+        if any(repeats(row, other) for other in already + [c[0] for c in chosen]):
+            continue
+        chosen.append((row, fit, label, why))
+    order = {"owner": 0, "unclear": 1, "makler": 2}
+    return sorted(chosen, key=lambda c: (c[1] is None, order[c[2]]))
+
+
+def card(row, fit, label, why):
+    price = f"{row['price_uzs']:,}".replace(",", " ") + " so'm" if row["price_uzs"] else "price not found"
+    if row["per_person"]:
+        price += " (per person)"
+    badge = {"owner": "🟢 likely owner", "unclear": "🟡 unclear", "makler": "🔴 likely makler"}[label]
+    return "\n".join([
+        f"🏠 {row['district'] or 'district not found'} · {row['rooms'] or '?'} rooms · floor {row['floor'] or '?'}",
+        f"💵 {price}",
+        f"{badge} ({why})",
+        f"📞 {', '.join(json.loads(row['phones'])) or 'see post'}",
+        *(["⚠️ some details are missing, open the post"] if fit is None else []),
+        f"{row['posted'][:10]} · {row['link']}"])
+
+
+# ---------- Telegram ----------
+async def read_channel(client, db, channel, cfg):
+    row = db.execute("SELECT last_id FROM progress WHERE channel = ?", (channel,)).fetchone()
+    last_id = row["last_id"] if row else 0
+    since = datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])
+    entity = await client.get_entity(int(channel) if channel.lstrip("-").isdigit() else channel)
+    username = getattr(entity, "username", None)
+    tally, newest = Counter(), last_id
+    async for m in client.iter_messages(entity, min_id=last_id, limit=cfg["scan"]["max_posts_per_channel"]):
+        if m.date < since:
+            break
+        newest = max(newest, m.id)
+        if not m.raw_text:
+            continue
+        link = f"https://t.me/{username}/{m.id}" if username else f"https://t.me/c/{entity.id}/{m.id}"
+        tally[save(db, channel, m.id, m.date.isoformat(), link, m.raw_text, cfg["scan"]["usd_rate"]) or "rental"] += 1
+    db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?)", (channel, newest))
+    db.execute("INSERT OR IGNORE INTO tally VALUES (?, 0, 0)", (channel,))
+    db.execute("UPDATE tally SET posts = posts + ?, rentals = rentals + ? WHERE channel = ?",
+               (sum(tally.values()), tally["rental"], channel))
+    db.commit()
+    return tally
+
+
+async def read_all(client, db, cfg, quiet=False):
+    total = Counter()
+    for channel in cfg["scan"]["channels"]:
+        try:
+            try:
+                tally = await read_channel(client, db, channel, cfg)
+            except errors.FloodWaitError as e:
+                print(f"  Telegram asked us to wait {e.seconds}s, waiting")
+                await asyncio.sleep(e.seconds + 5)
+                tally = await read_channel(client, db, channel, cfg)     # one more try, then skip it
+            total += tally
+            if not quiet:
+                print(f"  {channel}: {tally['rental']} rentals, {sum(tally.values()) - tally['rental']} other posts")
+        except errors.FloodWaitError as e:
+            print(f"  {channel}: skipped this round, Telegram asked for another {e.seconds}s")
+            await asyncio.sleep(e.seconds + 5)
+        except (ValueError, ConnectionError, errors.RPCError) as e:
+            print(f"  {channel}: could not read ({type(e).__name__}). Check the name, or join it first.")
+        await asyncio.sleep(random.uniform(1.5, 3.5))      # stay gentle on the account
+    return total
+
+
+async def deliver(client, db, found, limit):
+    for item in found[:limit]:
+        await client.send_message("me", card(*item), link_preview=False)
+        db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (item[0]["channel"], item[0]["msg_id"]))
+        db.commit()
+        await asyncio.sleep(1)
+
+
+def summary(db, cfg):
+    rows = db.execute("SELECT * FROM listings").fetchall()
+    counts = flats_per_phone(rows)
+    labels = Counter(judge(r, counts, cfg["scan"]["makler_from"])[0] for r in rows)
+    print(f"\nSaved rentals: {len(rows)}  owner {labels['owner']} · unclear {labels['unclear']} · makler {labels['makler']}")
+    prices = defaultdict(list)
+    for r in rows:
+        if r["district"] and r["price_uzs"] and not r["per_person"] and not r["shared"]:
+            prices[r["district"]].append(r["price_uzs"])
+    for district, values in sorted(prices.items()):
+        if len(values) >= 5:
+            print(f"  {district}: median {statistics.median(values):,.0f} so'm ({len(values)} posts)")
+
+
+def rank_channels(db, cfg):
+    """One dict per channel, best first. Channels with under 10 rentals are listed last: too few to judge."""
+    since = (datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])).isoformat()
+    everything = db.execute("SELECT * FROM listings ORDER BY posted").fetchall()
+    counts = flats_per_phone(everything)
+    first = {}                                             # which channel had each text first
+    for r in everything:
+        first.setdefault(r["fingerprint"], (r["channel"], r["msg_id"]))
+    posts = {t["channel"]: t for t in db.execute("SELECT * FROM tally")}
+    table = []
+    for channel in cfg["scan"]["channels"]:
+        rows = [r for r in everything if r["channel"] == channel and r["posted"] >= since]
+        n, t = len(rows), posts.get(channel)
+        if not n:
+            table.append(dict(channel=channel, rentals=0, score=0))
+            continue
+
+        def share(test):
+            return sum(1 for r in rows if test(r)) / n
+        d = dict(channel=channel, rentals=n, per_day=n / cfg["scan"]["days"],
+                 on_topic=t["rentals"] / t["posts"] if t and t["posts"] else 1,
+                 complete=share(lambda r: r["district"] and r["rooms"] and r["price_uzs"] and r["phones"] != "[]"),
+                 original=share(lambda r: first[r["fingerprint"]] == (r["channel"], r["msg_id"])),
+                 makler=share(lambda r: judge(r, counts, cfg["scan"]["makler_from"])[0] == "makler"))
+        d["score"] = round(100 * (0.3 * d["complete"] + 0.25 * d["original"] + 0.35 * (1 - d["makler"])
+                                  + 0.1 * d["on_topic"]))
+        table.append(d)
+    return sorted(table, key=lambda d: (d["rentals"] < 10, -d["score"], -d["rentals"]))
+
+
+def show_channels(db, cfg):
+    print(f"{'score':>5} {'rentals':>7} {'per day':>7} {'complete':>8} {'original':>8} {'makler':>6}  channel")
+    for d in rank_channels(db, cfg):
+        if not d["rentals"]:
+            print(f"{'-':>5} {0:>7} {'':>32}  {d['channel']}  (nothing read)")
+            continue
+        few = "  (too few posts to judge)" if d["rentals"] < 10 else ""
+        print(f"{d['score']:>5} {d['rentals']:>7} {d['per_day']:>7.1f} {d['complete']:>8.0%} {d['original']:>8.0%}"
+              f" {d['makler']:>6.0%}  {d['channel']}{few}")
+
+
+def export(db, cfg, mask=False, path=HERE / "listings.csv"):
+    rows = db.execute("SELECT * FROM listings ORDER BY posted DESC").fetchall()
+    counts = flats_per_phone(rows)
+    columns = [c for c in FIELDS if c != "fingerprint" and not (mask and c in ("text", "link", "msg_id"))]
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        w.writerow(columns + ["label", "reason"])
+        for r in rows:
+            values = {c: r[c] for c in columns}
+            phones = json.loads(r["phones"])
+            values["phones"] = ", ".join(p[:6] + "*****" + p[-2:] if mask else p for p in phones)
+            values["audience"] = ", ".join(json.loads(r["audience"]))
+            w.writerow([values[c] for c in columns] + list(judge(r, counts, cfg["scan"]["makler_from"])))
+    print(f"Saved {len(rows)} rows to {path}")
+
+
+def ask_keys(path):
+    """First run: asks for the two Telegram API values and keeps them in .env on this computer."""
+    print("First time setup. Get both values at https://my.telegram.org (API development tools).")
+    api_id = input("API ID (numbers only): ").strip()
+    api_hash = getpass("API hash (nothing shows while you paste): ").strip()
+    if not api_id.isdigit() or not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+        sys.exit("That does not look right: the ID is only digits, the hash is 32 letters and digits. Run it again.")
+    path.write_text(f"API_ID={api_id}\nAPI_HASH={api_hash}\n", encoding="utf-8")
+    path.chmod(0o600)
+    os.environ.update(API_ID=api_id, API_HASH=api_hash)
+
+
+async def login():
+    """Logs in once on your own computer and prints a key that a server can use instead of a login code."""
+    load_dotenv(HERE / ".env")
+    if not os.getenv("API_ID") or not os.getenv("API_HASH"):
+        ask_keys(HERE / ".env")
+    client = TelegramClient(StringSession(), int(os.environ["API_ID"]), os.environ["API_HASH"],
+                            device_model="Kvartira server")
+    await client.start()
+    print("\nPut this in LivOps as the secret variable TG_SESSION. It opens your whole Telegram account:"
+          "\nnever send it to anyone or paste it in a chat. To cancel it: Telegram > Settings > Devices >"
+          " Kvartira server.\n")
+    print(client.session.save())
+    await client.disconnect()
+
+
+async def wait_for_keys():
+    """On a server without keys: say what is missing and stay quiet, instead of crashing again and again."""
+    missing = [k for k in ("API_ID", "API_HASH", "TG_SESSION") if not os.getenv(k)]
+    print("Waiting. Add these secret variables in LivOps: " + ", ".join(missing), flush=True)
+    while True:
+        await asyncio.sleep(3600)
+
+
+async def run(mode, cfg, db):
+    load_dotenv(HERE / ".env")
+    server = bool(os.getenv("DATA_DIR"))
+    if server and not all(os.getenv(k) for k in ("API_ID", "API_HASH", "TG_SESSION")):
+        await wait_for_keys()
+    if not os.getenv("API_ID") or not os.getenv("API_HASH"):
+        ask_keys(HERE / ".env")
+    session = StringSession(os.environ["TG_SESSION"]) if server else str(HERE / "account")
+    client = TelegramClient(session, int(os.environ["API_ID"]), os.environ["API_HASH"],
+                            flood_sleep_threshold=120)
+    if server:
+        await client.connect()
+        if not await client.is_user_authorized():
+            print("TG_SESSION no longer works. Make a new one with: python main.py login", flush=True)
+            while True:
+                await asyncio.sleep(3600)
+    else:
+        await client.start()      # first run: asks for your phone and the login code here in the terminal
+    try:
+        if mode == "find":
+            await find(client, cfg, HERE / "channels_found.csv")
+            return
+        print("Reading channels...")
+        await read_all(client, db, cfg)
+        found = results(db, cfg, only_new=True)
+        print(f"\n{len(found)} matching flats")
+        await deliver(client, db, found, cfg["scan"]["send_limit"])
+        print(f"Sent {min(len(found), cfg['scan']['send_limit'])} to your Saved Messages")
+        summary(db, cfg)
+        if mode == "watch":       # from now on only new posts: do not send the rest of the first batch bit by bit
+            for item in found[cfg["scan"]["send_limit"]:]:
+                db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?",
+                           (item[0]["channel"], item[0]["msg_id"]))
+            db.commit()
+        while mode == "watch":
+            await asyncio.sleep(cfg["scan"]["check_every_minutes"] * 60)
+            await read_all(client, db, cfg, quiet=True)
+            found = results(db, cfg, only_new=True)
+            print(f"{datetime.now():%H:%M} {len(found)} new matches")
+            await deliver(client, db, found, cfg["scan"]["send_limit"])
+    finally:
+        await client.disconnect()
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode not in ("scan", "watch", "find", "channels", "login", "export"):
+        sys.exit(__doc__)
+    cfg = tomllib.loads((HERE / "config.toml").read_text(encoding="utf-8"))
+    if mode == "login":
+        asyncio.run(login())
+        return
+    db = open_db()
+    if mode == "export":
+        export(db, cfg, mask="--mask" in sys.argv)
+    elif mode == "channels":
+        show_channels(db, cfg)
+    else:
+        try:
+            asyncio.run(run(mode, cfg, db))
+        except KeyboardInterrupt:
+            print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
