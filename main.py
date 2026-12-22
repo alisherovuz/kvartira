@@ -35,7 +35,7 @@ from server_login import server_client
 HERE = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
 DB_FILE = DATA / "listings.db"
-PARSER_VERSION = 2             # raise it when parser.py changes: saved posts are then read again
+PARSER_VERSION = 3             # raise it when parser.py changes: saved posts are then read again
 FIELDS = ["channel", "msg_id", "posted", "link", "text", "fingerprint", "district", "rooms", "floor",
           "price_uzs", "price_text", "per_person", "shared", "phones", "audience", "fee_mentioned", "claims_owner"]
 
@@ -498,3 +498,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

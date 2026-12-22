@@ -1,0 +1,10 @@
+*
+!requirements.txt
+!main.py
+!parser.py
+!finder.py
+!server_login.py
+!bot.py
+!worker.py
+!config.toml
+!Dockerfile

@@ -213,7 +213,11 @@ def parse(text: str, usd_rate: float = 12_700) -> Listing:
             if m and not out.floor and 1 <= int(m[own]) <= int(m[total]):
                 out.floor = f"{m[own]}/{m[total]}"
 
-    lines = RE_DEPOSIT.sub(" ", body).splitlines()         # a deposit is not the rent
+    # Keep the building's last digit out of a following price: "2/1/9 351$"
+    # means $351, not $9,351. Parse rooms/floors first, then mask their notation.
+    price_body = RE_TRIPLE.sub(" ", body)
+    price_body = RE_FLOOR.sub(" ", price_body)
+    lines = RE_DEPOSIT.sub(" ", price_body).splitlines()  # a deposit is not the rent
     chunks = ["\n".join(lines[i:i + 2]) for i, l in enumerate(lines) if RE_PRICE_LINE.search(l)]
     chunks.append("\n".join(lines))
     for chunk in chunks:
@@ -229,3 +233,4 @@ def parse(text: str, usd_rate: float = 12_700) -> Listing:
                             not re.match(rf"\s*[:\-–]?\s*{NEG}", body[m.end():m.end() + 15])
                             for m in RE_FEE.finditer(body))
     return out
+

@@ -11,6 +11,9 @@ import main
 from parser import parse
 
 CASES = [
+    ("Shayxontohur kvartira ijaraga 2/1/9 351$ EGASI +998 90 111 22 01",
+     dict(rooms=2, floor="1/9", price_uzs=4_457_700)),
+    ("Chilonzor 2 xona kvartira ijaraga 5/9 400$", dict(rooms=2, floor="5/9", price_uzs=5_080_000)),
     ("🏠 Manzil: Olmazor tumani\nXonalar: 3\nNarxi: 450$\nTel: +998 90 111 22 33 EGASI",
      dict(district="Olmazor", rooms=3, price_uzs=5_715_000, phones=["+998901112233"], claims_owner=True, shared=False)),
     ("Mirzo Ulugbek tumani Geofizika 3/3/4 Oila zaks Narxi 250$ 971112233",
@@ -361,3 +364,4 @@ if __name__ == "__main__":
     asyncio.run(test_server_login())
     test_ranking()
     raise SystemExit(bool(wrong))
+
