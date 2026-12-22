@@ -163,6 +163,7 @@ class Bot:
         ''')
         self.last_cleanup = 0
         self.recent = {}
+        self.next_send = {}
         self.cleanup()
 
     def cleanup(self):
@@ -174,13 +175,20 @@ class Bot:
             self.db.execute("DELETE FROM users WHERE touched < ?", (now - RETENTION_DAYS * 86400,))
             self.db.execute("DELETE FROM cards WHERE user_id NOT IN (SELECT id FROM users)")
         self.recent = {uid: stamp for uid, stamp in self.recent.items() if time.monotonic() - stamp < 60}
+        self.next_send = {uid: stamp for uid, stamp in self.next_send.items() if stamp > time.monotonic()}
         self.last_cleanup = now
 
     def say(self, uid, text, keyboard=None):
+        # Pace result pages per chat instead of repeatedly hitting Telegram's limits.
+        delay = self.next_send.get(uid, 0) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
         params = dict(chat_id=uid, text=text, link_preview_options={"is_disabled": True})
         if keyboard is not None:
             params["reply_markup"] = {"inline_keyboard": keyboard}
-        return self.api.call("sendMessage", **params)
+        response = self.api.call("sendMessage", **params)
+        self.next_send[uid] = time.monotonic() + 1.1
+        return response
 
     def menu(self, uid, lang, filters):
         t = TEXT[lang]

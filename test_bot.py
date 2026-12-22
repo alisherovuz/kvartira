@@ -27,6 +27,9 @@ class FakeAPI:
 
 class BotTests(unittest.TestCase):
     def setUp(self):
+        sleeper = patch("bot.time.sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
@@ -141,6 +144,18 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.app.db.execute("SELECT lang FROM users").fetchone()[0], "ru")
         self.send(text="/start")
         self.assertIn("Настройте", self.messages()[-1]["text"])
+
+    def test_language_can_be_chosen_before_consent(self):
+        self.send(action="language:ru")
+        self.assertIn("Согласны", self.messages()[-1]["text"])
+        self.send(action="language:uz")
+        self.assertIn("rozimisiz", self.messages()[-1]["text"])
+
+    def test_result_pages_are_paced(self):
+        self.app.say(1, "first")
+        self.app.say(1, "second")
+        self.sleep.assert_called_once()
+        self.assertGreater(self.sleep.call_args.args[0], 0)
 
     def test_pagination_and_cross_user_vote_protection(self):
         self.consent(1)
