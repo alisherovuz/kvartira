@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
+from analytics import Analytics
 from main import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from parser import DISTRICTS, landmark, normalise
 
@@ -66,34 +67,48 @@ DISTRICT_LABELS = {
 }
 FLOW = {
     "uz": {
-        "home":"🔑 Kalit — Toshkentda kvartira toping.", "find":"🏠 Kvartira izlash", "saved":"Oxirgi filtrlar",
-        "district":"📍 Qaysi tumanlardan izlaymiz? Bir yoki bir nechta tumanni tanlang.",
-        "rooms":"🏠 Necha xonali kvartira kerak? Bir nechta variantni tanlash mumkin.",
-        "budget":"💵 Oylik ijara uchun qancha to‘lay olasiz? Budjetni dollarda tanlang.",
-        "custom":"Boshqa budjet", "custom_prompt":"Eng kam va eng ko‘p summani yozing. Masalan: 300 500",
-        "continue":"Davom etish →", "back":"← Orqaga", "confirm":"Qidiruv sozlamalarini tekshiring.",
-        "whole":"Faqat butun kvartiralar, oylik ijara.", "go":"🔎 Shu filtrlar bo‘yicha qidirish",
-        "edit":"Filtrlarni o‘zgartirish", "home_button":"Bosh sahifa",
-        "searching":"🔎 E’lonlar tekshirilmoqda…", "result":"Variant", "prev":"← Oldingi", "next":"Keyingi →",
-        "verify":"E’lon hali faol ekanini asl postdan tekshiring. Narx va makler belgisi taxminiy.",
+        "home":"🔑 Toshkentda kvartira qidiryapsizmi?", "find":"🏠 Kvartira izlash", "saved":"Avvalgi qidiruv",
+        "district":"📍 Qaysi tumandan kvartira izlaymiz?",
+        "rooms":"🏠 Necha xona kerak?",
+        "budget":"💵 Oylik budjetingiz qancha?\n\nBoshqa summa bo‘lsa, yozing: 300–500",
+        "custom":"Boshqa budjet", "custom_prompt":"Oylik budjetingizni dollarda yozing. Masalan: 300–500",
+        "continue":"Davom etish →", "back":"← Orqaga", "confirm":"Hammasi to‘g‘rimi?",
+        "whole":"Faqat butun kvartiralar, oylik ijara.", "go":"🔎 Qidirish",
+        "edit":"O‘zgartirish", "home_button":"Bosh sahifa",
+        "searching":"🔎 Mos kvartiralarni izlayapmiz…", "result":"Variant", "prev":"← Oldingi", "next":"Keyingi →",
+        "verify":"Mavjudligini asl e’londan tekshiring.",
         "coverage":"So‘nggi 30 daqiqada o‘qilgan manbalar: {n}/{total}",
+        "anywhere":"Butun Toshkent", "anyrooms":"Farqi yo‘q", "upto":"$300 gacha",
+        "high":"$800 dan yuqori", "new_search":"🔎 Yangi qidiruv", "report":"Band",
+        "language":"Til", "no_results":"Bu filtrlarga mos kvartira yo‘q. Budjet yoki tumanni o‘zgartirib ko‘ring.",
+        "retry":"Qayta urinish", "no_more":"Boshqa variant qolmadi.",
+        "multi":"Bir nechta tuman", "multi_prompt":"Tumanlarni tanlang, so‘ng davom eting.",
     },
     "ru": {
-        "home":"🔑 Kalit — найдите квартиру в Ташкенте.", "find":"🏠 Найти квартиру", "saved":"Последние фильтры",
-        "district":"📍 В каких районах искать? Выберите один или несколько.",
-        "rooms":"🏠 Сколько комнат нужно? Можно выбрать несколько вариантов.",
-        "budget":"💵 Выберите диапазон месячной аренды в долларах.",
-        "custom":"Другой бюджет", "custom_prompt":"Напишите минимум и максимум, например: 300 500",
-        "continue":"Далее →", "back":"← Назад", "confirm":"Проверьте параметры поиска.",
-        "whole":"Только целые квартиры, помесячная аренда.", "go":"🔎 Искать по этим фильтрам",
-        "edit":"Изменить фильтры", "home_button":"Главная",
-        "searching":"🔎 Проверяем объявления…", "result":"Вариант", "prev":"← Назад", "next":"Далее →",
-        "verify":"Уточните актуальность в исходном посте. Цена и статус маклера приблизительные.",
+        "home":"🔑 Ищете квартиру в Ташкенте?", "find":"🏠 Найти квартиру", "saved":"Последний поиск",
+        "district":"📍 В каком районе ищем квартиру?",
+        "rooms":"🏠 Сколько комнат нужно?",
+        "budget":"💵 Какой бюджет на месяц?\n\nИли напишите свой: 300–500",
+        "custom":"Другой бюджет", "custom_prompt":"Напишите бюджет в долларах за месяц. Например: 300–500",
+        "continue":"Далее →", "back":"← Назад", "confirm":"Всё верно?",
+        "whole":"Только целые квартиры, помесячная аренда.", "go":"🔎 Найти",
+        "edit":"Изменить", "home_button":"Главная",
+        "searching":"🔎 Ищем подходящие квартиры…", "result":"Вариант", "prev":"← Назад", "next":"Далее →",
+        "verify":"Проверьте актуальность в исходном объявлении.",
         "coverage":"Источников обновлено за 30 мин: {n}/{total}",
+        "anywhere":"Весь Ташкент", "anyrooms":"Неважно", "upto":"До $300",
+        "high":"От $800", "new_search":"🔎 Новый поиск", "report":"Сдано",
+        "language":"Язык", "no_results":"По этим фильтрам квартир нет. Попробуйте изменить бюджет или район.",
+        "retry":"Повторить", "no_more":"Других вариантов нет.",
+        "multi":"Несколько районов", "multi_prompt":"Выберите районы, затем нажмите «Далее».",
     },
 }
-TEXT["uz"]["open"] = "Asl e’lonni ko‘rish"
-TEXT["ru"]["open"] = "Открыть исходный пост"
+TEXT["uz"]["open"] = "Asl e’lonni ochish"
+TEXT["ru"]["open"] = "Открыть объявление"
+TEXT["uz"]["welcome"] = "🔑 Kalit — Toshkentda kvartira topamiz.\n\nQidiruv sozlamalari, Telegram ID, foydalanish va qidiruv statistikasi 30 kun saqlanadi. Ma’lumotlaringizni /delete orqali o‘chirishingiz mumkin. Davom etishga rozimisiz?"
+TEXT["ru"]["welcome"] = "🔑 Kalit — поиск квартиры в Ташкенте.\n\nНастройки, Telegram ID и статистика использования и поиска хранятся 30 дней. Удалить свои данные можно через /delete. Согласны продолжить?"
+TEXT["uz"]["invalid_budget"] = "Budjetni to‘g‘ri yozing, masalan: 300–500."
+TEXT["ru"]["invalid_budget"] = "Введите бюджет, например: 300–500."
 
 
 def button(text, data):
@@ -193,7 +208,7 @@ class SearchIndex:
             query += " ORDER BY district IS NULL, posted DESC"
             selected, prior, fingerprints = [], [], set()
             for row in db.execute(query, args):
-                if matches(row, filters, rate) is not True:
+                if row["fingerprint"] in fingerprints or matches(row, filters, rate) is not True:
                     continue
                 label, _ = judge(row, self.counts, self.cfg["scan"]["makler_from"])
                 if filters["hide_maklers"] and label == "makler":
@@ -235,6 +250,7 @@ class Bot:
             CREATE TABLE IF NOT EXISTS wizard (user_id INTEGER PRIMARY KEY, step TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS active_batch (user_id INTEGER PRIMARY KEY, batch TEXT NOT NULL);
         ''')
+        self.analytics = Analytics(self.db)
         self.last_cleanup = 0
         self.recent = {}
         self.next_send = {}
@@ -250,6 +266,7 @@ class Bot:
             self.db.execute("DELETE FROM cards WHERE user_id NOT IN (SELECT id FROM users)")
             self.db.execute("DELETE FROM wizard WHERE user_id NOT IN (SELECT id FROM users)")
             self.db.execute("DELETE FROM active_batch WHERE user_id NOT IN (SELECT id FROM users)")
+            self.analytics.cleanup(now)
         self.recent = {uid: stamp for uid, stamp in self.recent.items() if time.monotonic() - stamp < 60}
         self.next_send = {uid: stamp for uid, stamp in self.next_send.items() if stamp > time.monotonic()}
         self.last_cleanup = now
@@ -287,40 +304,52 @@ class Bot:
             self.db.execute("INSERT OR REPLACE INTO wizard VALUES (?,?)", (uid, step))
 
     def show_step(self, uid, lang, filters, step, mid=None):
-        t = TEXT[lang]
-        w = FLOW[lang]
+        t, w = TEXT[lang], FLOW[lang]
         self.set_step(uid, step)
         back = button(w["back"], "back")
         if step == "home":
-            self.render(uid, w["home"], [[button(w["find"], "new")],
-                [button(w["saved"], "confirm")], [button("O‘zbekcha / Русский", "lang")]], mid)
-        elif step == "district":
+            keyboard = [[button(w["find"], "new")]]
+            searches = self.db.execute("SELECT searches FROM users WHERE id=?", (uid,)).fetchone()
+            if searches and searches[0]:
+                keyboard.append([button(w["saved"], "confirm")])
+            keyboard.append([button(w["language"], "lang")])
+            if uid in self.admins:
+                keyboard.append([button("Admin", "admin:7")])
+            self.render(uid, w["home"], keyboard, mid)
+        elif step in ("district", "district_multi"):
             labels = DISTRICT_LABELS[lang]
             selected = filters["districts"]
-            choices = [button(("✓ " if name in selected else "") + labels[i], f"d:{i}") for i, name in enumerate(DISTRICTS)]
-            self.render(uid, w["district"], [choices[i:i+2] for i in range(0, len(choices), 2)] +
-                        [[button(("✓ " if not selected else "") + t["any"], "d:all")],
-                         [back, button(w["continue"], "rooms")]], mid)
+            multi = step == "district_multi"
+            choices = [button(("✓ " if multi and name in selected else "") + labels[i], f"d:{i}") for i, name in enumerate(DISTRICTS)]
+            keyboard = [choices[i:i+2] for i in range(0, len(choices), 2)]
+            if multi:
+                keyboard += [[button(w["anywhere"], "d:all")], [back, button(w["continue"], "rooms")]]
+            else:
+                keyboard += [[button(w["anywhere"], "d:all")], [button(w["multi"], "district_multi"), back]]
+            self.render(uid, w["multi_prompt"] if multi else w["district"], keyboard, mid)
         elif step == "rooms":
-            choices = [button(("✓ " if n in filters["rooms"] else "") + str(n), f"r:{n}") for n in range(1, 10)]
-            self.render(uid, w["rooms"], [choices[:5], choices[5:],
-                        [button(("✓ " if not filters["rooms"] else "") + t["any"], "r:all")],
-                        [back, button(w["continue"], "budget")]], mid)
-        elif step == "budget":
-            self.render(uid, w["budget"], [[button(f"${lo}–{hi}", f"b:{lo}:{hi}"),
-                        button(f"${lo2}–{hi2}", f"b:{lo2}:{hi2}")]
-                        for (lo,hi),(lo2,hi2) in [((100,250),(200,350)),((250,400),(300,500)),((400,600),(500,800)),((700,1000),(1000,1500))]]
-                        + [[button(w["custom"], "custom")], [back]], mid)
-        elif step == "custom":
-            self.render(uid, w["custom_prompt"], [[back]], mid)
+            self.render(uid, w["rooms"], [[button("1", "r:1"), button("2", "r:2"), button("3", "r:3"), button("4+", "r:4plus")],
+                        [button(w["anyrooms"], "r:all")], [back]], mid)
+        elif step in ("budget", "custom"):
+            self.render(uid, w["budget"], [[button(w["upto"], "b:0:300"), button("$300–500", "b:300:500")],
+                        [button("$500–800", "b:500:800"), button(w["high"], "b:800:100000")], [back]], mid)
         elif step == "confirm":
             districts = [DISTRICT_LABELS[lang][list(DISTRICTS).index(d)] for d in filters["districts"] if d in DISTRICTS]
-            summary = (w["confirm"] + "\n\n" + t["district"] + ": " + (", ".join(districts) or t["any"]) +
-                       "\n" + t["rooms"] + ": " + (", ".join(map(str, sorted(filters["rooms"]))) or t["any"]) +
-                       f"\n{t['budget']}: ${filters['price_min_usd']}–{filters['price_max_usd']} / {t['month']}" +
-                       "\n" + w["whole"])
-            self.render(uid, summary, [[button(t["maklers"] + ": " + t["yes" if filters["hide_maklers"] else "no"], "maklers")],
-                [button(w["go"], "go")], [button(w["edit"], "district"), button(w["home_button"], "home")]], mid)
+            rooms = sorted(filters["rooms"])
+            room_text = "4+" if rooms == list(range(4,10)) else (", ".join(map(str,rooms)) or w["anyrooms"])
+            budget = self.budget_text(lang, filters)
+            summary = (w["confirm"] + "\n\n📍 " + (", ".join(districts) or w["anywhere"]) +
+                       "\n🏠 " + room_text + " " + t["room_word"] + "\n💵 " + budget)
+            self.render(uid, summary, [[button(w["go"], "go")], [button(w["edit"], "district")]], mid)
+
+    @staticmethod
+    def budget_text(lang, filters):
+        lo, hi = filters["price_min_usd"], filters["price_max_usd"]
+        if hi == 100000:
+            return f"${lo}+" 
+        if lo == 0:
+            return f"До ${hi}" if lang == "ru" else f"${hi} gacha"
+        return f"${lo}–{hi}"
 
     def page(self, uid, lang, batch, position, mid=None):
         t, w = TEXT[lang], FLOW[lang]
@@ -332,18 +361,15 @@ class Bot:
         count = self.db.execute("SELECT COUNT(*) FROM cards WHERE user_id=? AND batch=?", (uid,batch)).fetchone()[0]
         c = json.loads(row["data"])
         district = DISTRICT_LABELS[lang][list(DISTRICTS).index(c["district"])]
-        text = (f"🔑 {w['result']} {position+1}/{count}{'+' if count == RESULT_LIMIT else ''}\n\n"
-                f"📍 {district}\n🏠 {c['rooms']} {t['room_word']}\n"
-                f"💵 ≈ ${c['usd']} / {t['month']}\n{t['floor']}: {c['floor'] or t['unknown']}\n"
-                f"{t[c['label']]}\n📅 {c['date']}")
+        text = (f"{w['result']} {position+1}/{count}{'+' if count == RESULT_LIMIT else ''}\n\n"
+                f"💵 ${c['usd']} / {t['month']}\n📍 {district} · {c['rooms']} {t['room_word']}")
+        if c.get("floor"):
+            text += f"\n🏢 {t['floor']}: {c['floor']}"
         if c.get("area"):
             text += f"\n📐 {c['area']} m²"
+        text += f"\n📅 {c['date']} · {t[c['label']]}"
         if c["inferred"]:
             text += "\n⚠️ " + t["landmark"]
-        source_count = getattr(self.index, "sources", None)
-        if source_count is not None:
-            total = len(self.cfg["scan"]["channels"])
-            text += "\n" + w["coverage"].format(n=source_count, total=total)
         text += "\n\n" + w["verify"]
         nav = []
         if position:
@@ -353,11 +379,54 @@ class Bot:
         keyboard = [[{"text": t["open"], "url": c["link"]}]]
         if nav:
             keyboard.append(nav)
-        keyboard.extend([[button(w["edit"], "confirm"), button(w["home_button"], "home")],
-                         [button(t["gone"], f"vote:{row['id']}:gone")]])
+        keyboard.append([button(w["new_search"], "new"), button(w["report"], f"vote:{row['id']}:gone")])
         self.render(uid, text, keyboard, mid)
         with self.db:
             self.db.execute("UPDATE cards SET shown=1 WHERE id=?", (row["id"],))
+
+    def admin(self, uid, dayrange=7, mid=None):
+        # Fail closed for every command and every callback, including old buttons.
+        if uid not in self.admins:
+            return
+        a = self.analytics.totals(dayrange)
+        ratio = (f"{100*a['matches']/a['attempts']:.0f}%" if a["attempts"] else "—")
+        latency = (f"{a['avg']/1000:.1f}s" if a["matches"]+a["empty"] else "—")
+        biggest = max((n for _,n in a["trend"]), default=1) or 1
+        trend = "\n".join(f"{d[5:]}  {'▰' * round(8*n/biggest)}{'▱' * (8-round(8*n/biggest))}  {n}" for d,n in a["trend"])
+        sources = "—"
+        total = len(self.cfg["scan"]["channels"])
+        try:
+            with sqlite3.connect(self.index.path.resolve().as_uri()+"?mode=ro", uri=True, timeout=2) as live:
+                cutoff=(datetime.now(timezone.utc)-timedelta(minutes=30)).isoformat()
+                sources = str(sum(c in self.cfg["scan"]["channels"] for (c,) in live.execute(
+                    "SELECT channel FROM source_health WHERE last_success>=?", (cutoff,))))
+        except (sqlite3.Error, AttributeError):
+            pass
+        text = (f"📊 Kalit · Admin\n\nUsers (retained): {a['participants']}\n"
+                f"Active today: {a['dau']}\nSearches today: {a['today_searches']}\n"
+                f"Completed searches (retained): {a['historical']}\n\n"
+                f"Last {dayrange} days\nActive users: {a['active']} · New: {a['new']}\n"
+                f"Search attempts: {a['attempts']} · Searchers: {a['searchers']}\n"
+                f"With results: {a['matches']} ({ratio})\nNo matches: {a['empty']} · Errors: {a['errors']}\n"
+                f"Avg engine time: {latency}\nDistinct result cards seen: {a['views']}\n\n"
+                f"Searches · last 7 days\n{trend}\n\n"
+                f"Sources checked (30 min): {sources}/{total}\n"
+                f"Languages: UZ {a['langs'].get('uz',0)} · RU {a['langs'].get('ru',0)}\n"
+                f"Detailed tracking since {a['started']} · Tashkent time")
+        self.render(uid,text,[[button(("✓ " if dayrange==7 else "")+"7 days","admin:7"),
+                             button(("✓ " if dayrange==30 else "")+"30 days","admin:30")],
+                              [button("Demand",f"admin-demand:{dayrange}"),button("↻ Refresh",f"admin:{dayrange}")],
+                              [button("Home","home")]],mid)
+
+    def admin_demand(self, uid, days, mid=None):
+        if uid not in self.admins:
+            return
+        districts, rooms, budgets = self.analytics.demand(days)
+        def section(label, rows):
+            return label+"\n"+("\n".join(f"{k}: {v}" for k,v in rows) or "No data yet")
+        text=f"📊 Search demand · {days} days\n\n"+ "\n\n".join(
+            [section("Most requested districts",districts),section("Rooms",rooms),section("Budget",budgets)])
+        self.render(uid,text,[[button("← Overview",f"admin:{days}"),button("↻ Refresh",f"admin-demand:{days}")]],mid)
 
     def handle(self, update):
         self.cleanup()
@@ -391,16 +460,20 @@ class Bot:
             with self.db:
                 for table in ("cards","wizard","active_batch"):
                     self.db.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
+                self.analytics.forget(uid)
                 self.db.execute("DELETE FROM users WHERE id=?", (uid,))
             self.say(uid,t["deleted"])
             return
         if self.allowed and uid not in self.allowed and uid not in self.admins:
             self.render(uid,t["restricted"],message_id=mid)
             return
-        if command == "/stats" and uid in self.admins:
-            users = self.db.execute("SELECT COUNT(*), COALESCE(SUM(searches),0) FROM users").fetchone()
-            votes = dict(self.db.execute("SELECT vote, COUNT(*) FROM cards WHERE vote IS NOT NULL GROUP BY vote"))
-            self.say(uid, f"Participants: {users[0]}\nSearches: {users[1]}\nFeedback: {json.dumps(votes)}")
+        if command in ("/stats","/admin") or action in ("admin:7","admin:30","admin-demand:7","admin-demand:30"):
+            if uid in self.admins:
+                days = 30 if action.endswith(":30") else 7
+                if action.startswith("admin-demand:"):
+                    self.admin_demand(uid,days,mid)
+                else:
+                    self.admin(uid,days,mid)
             return
         if action in ("language:uz","language:ru"):
             lang = action.split(":")[1]
@@ -408,6 +481,7 @@ class Bot:
             if user:
                 with self.db:
                     self.db.execute("UPDATE users SET lang=?, touched=? WHERE id=?", (lang,time.time(),uid))
+                    self.analytics.touch(uid)
                 self.show_step(uid,lang,json.loads(user["filters"]),"home",mid)
             else:
                 self.render(uid,t["welcome"],[[button(t["agree"], "agree:"+lang)], [button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)
@@ -418,8 +492,10 @@ class Bot:
                 filters = copy.deepcopy(self.cfg["filter"])
                 filters.update(districts=[],rooms=[],whole_flat_only=True,skip_unknown_district=True,for_whom="",hide_maklers=False)
                 with self.db:
-                    self.db.execute("INSERT INTO users(id,lang,filters,touched) VALUES(?,?,?,?)",(uid,lang,json.dumps(filters),time.time()))
-                self.show_step(uid,lang,filters,"home",mid)
+                    now = time.time()
+                    self.db.execute("INSERT INTO users(id,lang,filters,touched,joined) VALUES(?,?,?,?,?)",(uid,lang,json.dumps(filters),now,now))
+                    self.analytics.touch(uid,now)
+                self.show_step(uid,lang,filters,"district",mid)
             else:
                 self.render(uid,"🔑 Kalit\nTilni tanlang / Выберите язык",[[button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)
             return
@@ -428,6 +504,7 @@ class Bot:
         step = stage[0] if stage else "home"
         with self.db:
             self.db.execute("UPDATE users SET touched=? WHERE id=?",(time.time(),uid))
+            self.analytics.touch(uid)
         if command == "/privacy":
             self.say(uid,t["welcome"]); return
         if command == "/help":
@@ -435,56 +512,76 @@ class Bot:
         if action == "lang":
             self.render(uid,"Tilni tanlang / Выберите язык",[[button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid); return
         if action == "new":
-            filters.update(districts=[],rooms=[],whole_flat_only=True,for_whom="")
+            filters.update(districts=[],rooms=[],whole_flat_only=True,for_whom="",hide_maklers=False)
             step = "district"
+        elif action == "district_multi":
+            step = "district_multi"
         elif action in ("home","district","rooms","budget","confirm","custom"):
             step = action
         elif action == "back":
-            step = {"district":"home","rooms":"district","budget":"rooms","custom":"budget","confirm":"budget"}.get(step,"home")
+            step = {"district":"home","district_multi":"district","rooms":"district","budget":"rooms","custom":"budget","confirm":"budget"}.get(step,"home")
         elif action.startswith("d:"):
+            if step not in ("district","district_multi"):
+                return
             v=action[2:]
             if v=="all":
                 filters["districts"]=[]
+                step="rooms"
             elif v.isdigit() and int(v)<len(DISTRICTS):
                 name=list(DISTRICTS)[int(v)]
-                if name in filters["districts"]: filters["districts"].remove(name)
-                else: filters["districts"].append(name)
+                if step == "district_multi":
+                    if name in filters["districts"]:
+                        filters["districts"].remove(name)
+                    else:
+                        filters["districts"].append(name)
+                else:
+                    filters["districts"]=[name]
+                    step="rooms"
             else: return
-            step="district"
         elif action.startswith("r:"):
+            if step != "rooms":
+                return
             v=action[2:]
             if v=="all": filters["rooms"]=[]
+            elif v=="4plus": filters["rooms"]=list(range(4,10))
             elif v in "123456789" and len(v)==1:
-                n=int(v)
-                if n in filters["rooms"]: filters["rooms"].remove(n)
-                else: filters["rooms"].append(n)
+                filters["rooms"]=[int(v)]
             else: return
-            step="rooms"
-        elif action.startswith("b:") or command=="/budget" or (step=="custom" and not cb and text and not command.startswith("/")):
-            values=action.split(":")[1:] if action else (text.split()[1:] if command=="/budget" else re.split(r"\s+|\s*[–—]\s*|(?<=\d)-(?=\d)",text.strip()))
+            step="budget"
+        elif action.startswith("b:") or command=="/budget" or (step in ("budget","custom") and not cb and text and not command.startswith("/")):
+            if action.startswith("b:") and step not in ("budget","custom"):
+                return
+            values=action.split(":")[1:] if action else (text.split()[1:] if command=="/budget" else re.split(r"\s*[–—]\s*|(?<=\d)\s*-\s*(?=\d)|\s+",text.strip().replace("$","")))
             if len(values)!=2 or not all(re.fullmatch(r"\d{1,6}",v) for v in values) or not 0<=int(values[0])<int(values[1])<=100000:
                 self.render(uid,t["invalid_budget"],[[button(w["back"],"budget")]],mid); return
             filters.update(price_min_usd=int(values[0]),price_max_usd=int(values[1]))
             step="confirm"
-        elif action=="maklers":
+        elif action=="maklers":  # legacy saved keyboard, no longer shown
             filters["hide_maklers"]=not filters["hide_maklers"]
             step="confirm"
         elif action=="go" and step=="confirm":
             progress = self.render(uid,w["searching"],message_id=mid)
             if not mid and isinstance(progress, dict):
                 mid = progress.get("message_id")
+            started = time.monotonic()
+            event_id = uuid.uuid4().hex
             try:
                 found=self.index.search(filters)
                 if getattr(self.index, "sources", None) == 0 and not getattr(self.index, "rows", []):
-                    self.render(uid,t["waiting"],[[button(w["go"],"go"),button(w["edit"],"confirm")]],mid)
+                    with self.db:
+                        self.analytics.search(uid,event_id,"error",0,round((time.monotonic()-started)*1000),filters)
+                    self.render(uid,t["waiting"],[[button(w["retry"],"go"),button(w["edit"],"district")]],mid)
                     return
                 hidden = {json.loads(r[0])["link"] for r in self.db.execute(
                     "SELECT data FROM cards WHERE user_id=? AND vote='gone'",(uid,))}
                 found = [item for item in found if item["link"] not in hidden]
             except sqlite3.Error:
-                self.render(uid,t["waiting"],[[button(w["go"],"go"),button(w["edit"],"confirm")]],mid); return
+                with self.db:
+                    self.analytics.search(uid,event_id,"error",0,round((time.monotonic()-started)*1000),filters)
+                self.render(uid,t["waiting"],[[button(w["retry"],"go"),button(w["edit"],"district")]],mid); return
             batch=uuid.uuid4().hex[:12]
             with self.db:
+                self.analytics.search(uid,event_id,"ok" if found else "empty",len(found),round((time.monotonic()-started)*1000),filters)
                 self.db.execute("UPDATE users SET searches=searches+1 WHERE id=?",(uid,))
                 self.db.execute("DELETE FROM cards WHERE user_id=? AND shown=0",(uid,))
                 self.db.execute("INSERT OR REPLACE INTO active_batch VALUES (?,?)",(uid,batch))
@@ -495,7 +592,7 @@ class Bot:
                 self.set_step(uid,"results")
                 self.page(uid,lang,batch,0,mid)
             else:
-                self.render(uid,t["empty"],[[button(w["edit"],"confirm"),button(w["home_button"],"home")]],mid)
+                self.render(uid,w["no_results"],[[button(w["edit"],"district"),button(w["retry"],"go")]],mid)
             return
         elif action.startswith("page:"):
             parts=action.split(":")
@@ -512,7 +609,7 @@ class Bot:
                     next_pos=card["position"]+1
                     if self.db.execute("SELECT 1 FROM cards WHERE user_id=? AND batch=? AND position=?",(uid,card["batch"],next_pos)).fetchone():
                         self.page(uid,lang,card["batch"],next_pos,mid)
-                    else: self.render(uid,t["thanks"],[[button(w["edit"],"confirm")]],mid)
+                    else: self.render(uid,w["no_more"],[[button(w["new_search"],"new")]],mid)
             return
         elif action=="search": # old keyboards require confirmation too
             step="confirm"

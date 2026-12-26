@@ -123,3 +123,23 @@ Local verification:
 python test_kvartira.py
 python -m unittest test_bot test_worker -q
 ```
+
+## Kalit v3: private Telegram dashboard
+
+Set the secret/environment variable `BOT_ADMIN_IDS` to the owner's numeric Telegram
+ID (send `/id` to the bot). Comma-separated IDs are supported if you intentionally
+grant access to additional admins. After the worker starts, send `/admin` in the
+private bot chat. The dashboard shows retained participants and completed search
+counts, active and new users, daily and 7/30-day search attempts, matches/empty/errors,
+engine duration, distinct shown result cards, language usage and reader coverage.
+The **Demand** screen shows aggregate requested districts, room groups and budgets.
+
+Per-user usage rows, search status/duration and selected filter categories expire
+after 30 days; `/delete` removes the participant's analytics as well as preferences
+and cards. Existing search totals are preserved, but detailed daily history starts
+with this release. No raw message text, usernames, contact numbers or external links
+are added to the analytics tables. The dashboard does not estimate link clicks.
+
+Public search is streamlined: select a district (optional multi-district choice),
+tap one of four room choices or any, choose a budget range or type your own,
+and confirm. Technical monitoring and advanced details are not on the result card.

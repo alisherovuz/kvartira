@@ -87,3 +87,14 @@ Language → apartment search → district(s) → room count(s) → budget → c
 all sources again for each user. The currency reference is configured in `config.toml`.
 See [LANGUAGE.md](LANGUAGE.md) for the language test matrix, limitations, and rollout
 quality gates. No external AI API is called.
+
+### Kalit v3 — simpler flow and admin analytics
+
+One tap advances district and room choices; 4+ covers larger flats, a short set of
+budget presets includes the popular $300–500 range, and users can type another
+range directly. After confirmation, one result message is edited in place. Existing
+users and the current Telegram session are retained. Admins listed in
+`BOT_ADMIN_IDS` see the private `/admin` overview and search-demand breakdown.
+Analytics are local and retained for 30 days, with deletion support.
+
+Run `python -m unittest test_bot test_worker -q` plus `python test_kvartira.py`.

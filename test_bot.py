@@ -69,9 +69,7 @@ class BotTests(unittest.TestCase):
     def search(self, uid=1):
         self.send(uid, text="/search")
         self.send(uid, action="d:6")
-        self.send(uid, action="rooms")
         self.send(uid, action="r:2")
-        self.send(uid, action="budget")
         self.send(uid, action="b:300:500")
         self.send(uid, action="go")
 
@@ -155,7 +153,7 @@ class BotTests(unittest.TestCase):
         self.send(action="language:ru")
         self.assertEqual(self.app.db.execute("SELECT lang FROM users").fetchone()[0], "ru")
         self.send(text="/start")
-        self.assertIn("найдите квартиру", self.messages()[-1]["text"])
+        self.assertIn("Ищете квартиру", self.messages()[-1]["text"])
 
     def test_language_can_be_chosen_before_consent(self):
         self.send(action="language:ru")
@@ -230,7 +228,7 @@ class BotTests(unittest.TestCase):
         self.send(1, text="/stats")
         self.assertNotIn("Participants:", self.messages()[-1]["text"])
         self.send(2, text="/stats")
-        self.assertIn("Participants: 1", self.messages()[-1]["text"])
+        self.assertIn("Users (retained): 1", self.messages()[-1]["text"])
 
     def test_malformed_callbacks_do_not_crash(self):
         self.consent()
@@ -276,19 +274,17 @@ class BotTests(unittest.TestCase):
     def test_wizard_multiple_selections_and_custom_budget(self):
         self.consent()
         self.send(action="new")
+        self.send(action="district_multi")
         self.send(action="d:0")
         self.send(action="d:6")
         self.send(action="rooms")
-        self.send(action="r:1")
         self.send(action="r:2")
-        self.send(action="budget")
-        self.send(action="custom")
-        self.send(text="300 500")
+        self.send(text="300 – 500")
         filters = json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
         self.assertEqual(filters["districts"], ["Bektemir", "Shayxontohur"])
-        self.assertEqual(filters["rooms"], [1,2])
+        self.assertEqual(filters["rooms"], [2])
         self.assertEqual(filters["price_max_usd"], 500)
-        self.assertIn("Qidiruv sozlamalarini", self.messages()[-1]["text"])
+        self.assertIn("Hammasi to‘g‘rimi", self.messages()[-1]["text"])
         self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 0)
         self.send(action="go")
         self.assertIn("1/5", self.messages()[-1]["text"])
@@ -302,7 +298,109 @@ class BotTests(unittest.TestCase):
         self.consent()
         self.send(action="custom")
         self.send(text="-300 500")
-        self.assertIn("/budget", self.messages()[-1]["text"])
+        self.assertIn("300–500", self.messages()[-1]["text"])
+
+    def test_single_tap_wizard_and_minimal_keys(self):
+        self.consent()
+        self.assertIn("Qaysi tumandan", self.messages()[-1]["text"])
+        self.send(action="d:6")
+        self.assertIn("Necha xona", self.messages()[-1]["text"])
+        keyboard = self.messages()[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([b["text"] for b in keyboard[0]], ["1","2","3","4+"])
+        self.assertEqual(sum(len(r) for r in keyboard),6)
+        self.send(action="r:2")
+        self.assertIn("Oylik budjet", self.messages()[-1]["text"])
+        keyboard = self.messages()[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(sum(len(r) for r in keyboard),5)
+        self.send(action="b:300:500")
+        self.assertIn("Hammasi to‘g‘rimi", self.messages()[-1]["text"])
+        self.assertEqual(self.app.analytics.totals()["attempts"],0)
+        self.send(action="go")
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        self.assertNotIn("manbalar:", self.messages()[-1]["text"])
+        self.assertEqual(self.app.analytics.totals()["matches"],1)
+        self.send(action="go") # repeated click cannot execute again
+        self.assertEqual(self.app.analytics.totals()["attempts"],1)
+
+    def test_old_buttons_cannot_change_new_step(self):
+        self.consent()
+        self.send(action="d:6")
+        self.send(action="d:0")
+        self.send(action="r:2")
+        self.send(action="r:1")
+        filters=json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
+        self.assertEqual(filters["districts"],["Shayxontohur"])
+        self.assertEqual(filters["rooms"],[2])
+
+    def test_4_plus_and_high_budget(self):
+        self.consent()
+        self.send(action="d:all")
+        self.send(action="r:4plus")
+        self.send(action="b:800:100000")
+        f=json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
+        self.assertEqual(f["rooms"],list(range(4,10)))
+        self.assertEqual(f["districts"],[])
+        self.assertIn("4+",self.messages()[-1]["text"])
+        self.assertIn("$800+",self.messages()[-1]["text"])
+
+    def test_admin_dashboard_and_demand_authorized(self):
+        self.consent(1)
+        self.search(1)
+        self.app.admins={2}
+        before=len(self.messages())
+        self.send(1, text="/admin")
+        self.send(1, action="admin:30")
+        self.send(1, action="admin-demand:7")
+        self.assertEqual(len(self.messages()), before)
+        self.send(2, text="/admin")
+        output=self.messages()[-1]["text"]
+        self.assertIn("Users (retained): 1",output)
+        self.assertIn("Search attempts: 1",output)
+        self.assertIn("With results: 1 (100%)",output)
+        self.assertIn("Active today: 1",output)
+        self.send(2, action="admin-demand:7")
+        self.assertIn("Shayxontohur: 1",self.messages()[-1]["text"])
+        self.assertIn("$300–500: 1",self.messages()[-1]["text"])
+        self.send(2, action="admin:30")
+        self.assertIn("Last 30 days",self.messages()[-1]["text"])
+
+    def test_analytics_error_empty_and_delete(self):
+        self.consent()
+        self.index.path=self.path/"missing.db"
+        self.search()
+        self.assertEqual(self.app.analytics.totals()["errors"],1)
+        self.index.path=self.path/"listings.db"
+        self.send(text="/budget 900 1000")
+        self.send(action="go")
+        a=self.app.analytics.totals()
+        self.assertEqual(a["attempts"],2)
+        self.assertEqual(a["empty"],1)
+        self.send(text="/delete")
+        self.assertEqual(self.app.analytics.totals()["attempts"],0)
+        self.assertEqual(self.app.analytics.totals()["dau"],0)
+
+    def test_analytics_activity_retention(self):
+        self.consent()
+        self.search()
+        self.app.db.execute("UPDATE users SET touched=?", (time.time()-31*86400,))
+        self.app.db.commit()
+        self.app.last_cleanup=0
+        self.app.cleanup()
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM activity_daily").fetchone()[0],0)
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM search_events").fetchone()[0],0)
+
+    def test_legacy_users_retained_without_fake_join_date(self):
+        old_path = self.path / "old.db"
+        with sqlite3.connect(old_path) as db:
+            db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY,lang TEXT NOT NULL,filters TEXT NOT NULL,touched REAL NOT NULL,searches INTEGER NOT NULL DEFAULT 0)")
+            db.execute("INSERT INTO users VALUES(?,?,?,?,?)",(99,"uz",json.dumps(self.cfg["filter"]),time.time(),13))
+        migrated=bot.Bot(self.api,old_path,self.index,self.cfg,admins=[99])
+        self.addCleanup(migrated.db.close)
+        row=migrated.db.execute("SELECT joined,searches FROM users WHERE id=99").fetchone()
+        self.assertIsNone(row["joined"])
+        self.assertEqual(row["searches"],13)
+        self.assertEqual(migrated.analytics.totals()["historical"],13)
+        self.assertEqual(migrated.analytics.totals()["attempts"],0)
 
     def test_wrong_token_webhook_and_poll_conflict_fail_closed(self):
         with patch.dict("os.environ", {"BOT_TOKEN": "123:fake", "BOT_USERNAME": "kalitapp"}):
