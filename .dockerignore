@@ -5,6 +5,8 @@
 !finder.py
 !server_login.py
 !bot.py
+!analytics.py
+!claude_api.py
 !worker.py
 !config.toml
 !Dockerfile

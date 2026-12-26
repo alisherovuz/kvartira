@@ -3,5 +3,5 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 DATA_DIR=/data
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py parser.py finder.py server_login.py bot.py analytics.py worker.py config.toml ./
+COPY main.py parser.py finder.py server_login.py bot.py analytics.py claude_api.py worker.py config.toml ./
 CMD ["python", "-u", "worker.py"]

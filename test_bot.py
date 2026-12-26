@@ -364,6 +364,22 @@ class BotTests(unittest.TestCase):
         self.send(2, action="admin:30")
         self.assertIn("Last 30 days",self.messages()[-1]["text"])
 
+    def test_claude_diagnostic_admin_only(self):
+        self.app.admins = {2}
+        with patch.object(self.app.claude_audit, "start") as start:
+            before = len(self.messages())
+            self.send(1, text="/claude")
+            self.send(1, action="admin-claude-run")
+            start.assert_not_called()
+            self.assertEqual(len(self.messages()), before)
+            self.send(2, text="/claude")
+            self.assertIn("synthetic language QA", self.messages()[-1]["text"])
+            self.send(2, action="admin-claude-run")
+            start.assert_called_once()
+            self.consent(1)
+            self.search(1)
+            start.assert_called_once()
+
     def test_analytics_error_empty_and_delete(self):
         self.consent()
         self.index.path=self.path/"missing.db"

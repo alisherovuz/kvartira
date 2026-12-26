@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 from analytics import Analytics
+from claude_api import ClaudeAudit, format_audit
 from main import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from parser import DISTRICTS, landmark, normalise
 
@@ -251,6 +252,7 @@ class Bot:
             CREATE TABLE IF NOT EXISTS active_batch (user_id INTEGER PRIMARY KEY, batch TEXT NOT NULL);
         ''')
         self.analytics = Analytics(self.db)
+        self.claude_audit = ClaudeAudit()
         self.last_cleanup = 0
         self.recent = {}
         self.next_send = {}
@@ -416,7 +418,7 @@ class Bot:
         self.render(uid,text,[[button(("✓ " if dayrange==7 else "")+"7 days","admin:7"),
                              button(("✓ " if dayrange==30 else "")+"30 days","admin:30")],
                               [button("Demand",f"admin-demand:{dayrange}"),button("↻ Refresh",f"admin:{dayrange}")],
-                              [button("Home","home")]],mid)
+                              [button("Claude API", "admin-claude"), button("Home","home")]],mid)
 
     def admin_demand(self, uid, days, mid=None):
         if uid not in self.admins:
@@ -474,6 +476,16 @@ class Bot:
                     self.admin_demand(uid,days,mid)
                 else:
                     self.admin(uid,days,mid)
+            return
+        if command == "/claude" or action in ("admin-claude", "admin-claude-run"):
+            if uid in self.admins:
+                if action == "admin-claude-run":
+                    self.claude_audit.start()
+                status = self.claude_audit.snapshot()
+                keyboard = [[button("↻ Refresh", "admin-claude"), button("← Admin", "admin:7")]]
+                if status["state"] != "running":
+                    keyboard.insert(0, [button("Run API check", "admin-claude-run")])
+                self.render(uid, format_audit(status), keyboard, mid)
             return
         if action in ("language:uz","language:ru"):
             lang = action.split(":")[1]

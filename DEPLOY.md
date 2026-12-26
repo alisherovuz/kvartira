@@ -143,3 +143,12 @@ are added to the analytics tables. The dashboard does not estimate link clicks.
 Public search is streamlined: select a district (optional multi-district choice),
 tap one of four room choices or any, choose a budget range or type your own,
 and confirm. Technical monitoring and advanced details are not on the result card.
+
+## Optional Anthropic diagnostic
+
+Set `ANTHROPIC_API_KEY` as a **secret**, and optionally `ANTHROPIC_MODEL`.
+Restart/redeploy the same worker and disk. Open `/claude` as an authorized
+administrator, select **Run API check**, and then **Refresh**. A connected response
+and the synthetic scores establish API connectivity, not accuracy on actual
+channel content. Public search remains fully local and continues if Anthropic
+is unavailable. Do not send Telegram-origin data or derived fields to the API.

@@ -98,3 +98,17 @@ users and the current Telegram session are retained. Admins listed in
 Analytics are local and retained for 30 days, with deletion support.
 
 Run `python -m unittest test_bot test_worker -q` plus `python test_kvartira.py`.
+
+### Claude API — private multilingual QA
+
+Set `ANTHROPIC_API_KEY` as a hosting secret; optional `ANTHROPIC_MODEL` defaults
+to `claude-sonnet-5-6`. Authorized admins can open `/claude` or the **Claude API**
+button in `/admin` and run a real Messages API request against eight invented
+Uzbek Latin, Cyrillic, Russian and English rental examples, comparing exact
+expected fields with the existing local parser. The public search never sends
+Telegram data or user messages to Claude; this is synthetic QA, not a claim of
+Claude-powered live results. The diagnostic runs in the background and fails
+safely if the key, model, API or JSON response is invalid.
+
+Terminal alternative: `python claude_api.py`. Offline test:
+`python -m unittest test_claude_api -q` (no network or key required).
