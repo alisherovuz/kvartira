@@ -1,0 +1,329 @@
+"""Offline bot tests with synthetic posts and a fake Telegram transport."""
+import copy
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import tomllib
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import bot
+import main
+
+CFG = tomllib.loads(Path("config.toml").read_text())
+
+
+class FakeAPI:
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        return {"message_id": len(self.calls)}
+
+
+class BotTests(unittest.TestCase):
+    def setUp(self):
+        sleeper = patch("bot.time.sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        self.cfg = copy.deepcopy(CFG)
+        self.api = FakeAPI()
+        self.db = main.open_db(self.path / "listings.db")
+        self.addCleanup(self.db.close)
+        self.index = bot.SearchIndex(self.path / "listings.db", self.cfg)
+        self.app = bot.Bot(self.api, self.path / "bot.db", self.index, self.cfg)
+        self.addCleanup(self.app.db.close)
+        self.seed()
+
+    def seed(self, count=5):
+        now = datetime.now(timezone.utc).isoformat()
+        for i in range(1, count + 1):
+            # Different floors/prices/contacts: distinct flats, all synthetic.
+            post = f"Shayxontohur kvartira ijaraga 2/{i}/9 {350+i}$ EGASI +998 90 111 22 {i:02d}"
+            main.save(self.db, "example_channel", i, now, f"https://t.me/example_channel/{i}", post, self.cfg["scan"]["usd_rate"])
+        self.db.commit()
+        self.index.loaded = 0
+
+    def send(self, uid=1, text=None, action=None, **kwargs):
+        message = {"message_id": 42, "chat": {"id": uid, "type": kwargs.get("chat_type", "private")},
+                   "from": {"id": uid, "language_code": kwargs.get("language", "uz")}, "text": text or ""}
+        update = {"update_id": 100, "message": message}
+        if action:
+            update = {"update_id": 100, "callback_query": {"id": "cb", "from": message["from"], "message": message, "data": action}}
+        self.app.handle(update)
+
+    def consent(self, uid=1):
+        self.send(uid, action="language:uz")
+        self.send(uid, action="agree:uz")
+
+    def messages(self):
+        return [params for method, params in self.api.calls if method in ("sendMessage", "editMessageText")]
+
+    def search(self, uid=1):
+        self.send(uid, text="/search")
+        self.send(uid, action="d:6")
+        self.send(uid, action="rooms")
+        self.send(uid, action="r:2")
+        self.send(uid, action="budget")
+        self.send(uid, action="b:300:500")
+        self.send(uid, action="go")
+
+    def test_consent_before_search(self):
+        self.send(text="/search")
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+        self.assertIn("Tilni tanlang", json.dumps(self.messages(), ensure_ascii=False))
+        self.consent()
+        self.send(text="/search")
+        self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 0)
+        self.search()
+        self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 1)
+
+    def test_no_raw_contacts_or_text_in_public_payload_or_state(self):
+        self.consent()
+        self.search()
+        payload = json.dumps(self.messages(), ensure_ascii=False)
+        self.assertNotIn("+998", payload)
+        self.assertNotIn("EGASI", payload)
+        self.assertIn("https://t.me/example_channel/", payload)
+        stored = " ".join(r[0] for r in self.app.db.execute("SELECT data FROM cards"))
+        self.assertNotIn("+998", stored)
+        self.assertNotIn("phones", stored)
+        self.assertNotIn("text", stored)
+
+    def test_each_user_has_own_filters(self):
+        self.consent(1)
+        self.consent(2)
+        self.send(1, text="/budget 700 900")
+        a, b = list(self.app.db.execute("SELECT filters FROM users ORDER BY id"))
+        self.assertEqual(json.loads(a[0])["price_min_usd"], 700)
+        self.assertEqual(json.loads(b[0])["price_min_usd"], 300)
+        self.assertEqual(self.cfg["filter"]["price_min_usd"], 300)
+
+    def test_invalid_budgets_do_not_change_filter(self):
+        self.consent()
+        for value in ["/budget", "/budget NaN 500", "/budget -1 500", "/budget 500 300", "/budget 1 999999", "/budget 300 300"]:
+            self.send(text=value)
+            f = json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
+            self.assertEqual(f["price_min_usd"], 300)
+
+    def test_private_and_malicious_links_excluded(self):
+        for url in ["https://t.me/c/123/4", "https://t.me/+invite", "https://evil.example/x", "https://t.me/example_channel/1?contact=123", "https://t.me/example_channel/1\n"]:
+            self.db.execute("UPDATE listings SET link=?", (url,))
+            self.db.commit()
+            self.index.loaded = 0
+            self.assertEqual(self.index.search(self.cfg["filter"]), [])
+
+    def test_missing_price_shared_and_old_excluded(self):
+        now = datetime.now(timezone.utc).isoformat()
+        main.save(self.db, "example_channel", 91, now, "https://t.me/example_channel/91", "Shayxontohur 2 xona kvartira ijaraga narxi kelishiladi", 12071)
+        self.db.execute("UPDATE listings SET shared=1 WHERE msg_id=1")
+        old = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
+        self.db.execute("UPDATE listings SET posted=? WHERE msg_id=2", (old,))
+        self.db.commit()
+        items = self.index.search(self.cfg["filter"])
+        self.assertEqual(len(items), 3)
+
+    def test_reposts_deduplicated(self):
+        row = self.db.execute("SELECT * FROM listings WHERE msg_id=1").fetchone()
+        main.save(self.db, "second_channel", 88, row["posted"], "https://t.me/second_channel/88", row["text"], 12071)
+        self.db.commit()
+        self.assertEqual(len(self.index.search(self.cfg["filter"])), 5)
+
+    def test_allowlist_and_id(self):
+        self.app.allowed = {1}
+        self.send(2, text="/start")
+        self.assertIn("tanlangan", self.messages()[-1]["text"])
+        self.send(2, text="/id")
+        self.assertEqual(self.messages()[-1]["text"], "Telegram ID: 2")
+        self.consent(2)
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+
+    def test_group_messages_ignored(self):
+        self.send(text="/start", chat_type="group")
+        self.assertEqual(self.messages(), [])
+
+    def test_language_persists(self):
+        self.consent()
+        self.send(action="lang")
+        self.send(action="language:ru")
+        self.assertEqual(self.app.db.execute("SELECT lang FROM users").fetchone()[0], "ru")
+        self.send(text="/start")
+        self.assertIn("найдите квартиру", self.messages()[-1]["text"])
+
+    def test_language_can_be_chosen_before_consent(self):
+        self.send(action="language:ru")
+        self.assertIn("Согласны", self.messages()[-1]["text"])
+        self.send(action="language:uz")
+        self.assertIn("rozimisiz", self.messages()[-1]["text"])
+
+    def test_result_pages_are_paced(self):
+        self.app.say(1, "first")
+        self.app.say(1, "second")
+        self.sleep.assert_called_once()
+        self.assertGreater(self.sleep.call_args.args[0], 0)
+
+    def test_pagination_and_cross_user_vote_protection(self):
+        self.consent(1)
+        self.consent(2)
+        self.search(1)
+        rows = self.app.db.execute("SELECT * FROM cards ORDER BY position").fetchall()
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(sum(r["shown"] for r in rows), 1)
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        self.assertEqual(self.messages()[-1]["message_id"], 42)
+        self.send(2, action=f"vote:{rows[0]['id']}:good")
+        self.assertIsNone(self.app.db.execute("SELECT vote FROM cards WHERE id=?", (rows[0]["id"],)).fetchone()[0])
+        self.send(1, action=f"vote:{rows[4]['id']}:good")
+        self.assertIsNone(self.app.db.execute("SELECT vote FROM cards WHERE id=?", (rows[4]["id"],)).fetchone()[0])
+        self.send(2, action=f"page:{rows[0]['batch']}:1")
+        self.assertEqual(self.app.db.execute("SELECT SUM(shown) FROM cards").fetchone()[0], 1)
+        before = len([m for m,_ in self.api.calls if m == "sendMessage"])
+        self.send(1, action=f"page:{rows[0]['batch']}:1")
+        self.assertIn("2/5", self.messages()[-1]["text"])
+        self.send(1, action=f"page:{rows[0]['batch']}:0")
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        self.assertEqual(len([m for m,_ in self.api.calls if m == "sendMessage"]), before)
+        self.assertEqual(self.app.db.execute("SELECT SUM(shown) FROM cards").fetchone()[0], 2)
+        self.send(1, action=f"vote:{rows[0]['id']}:gone")
+        self.assertIn("2/5", self.messages()[-1]["text"])
+        self.search(1)
+        batch = self.app.db.execute("SELECT batch FROM active_batch WHERE user_id=1").fetchone()[0]
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards WHERE batch=?", (batch,)).fetchone()[0], 4)
+
+    def test_delete_removes_user_and_feedback(self):
+        self.consent()
+        self.search()
+        self.send(text="/delete")
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 0)
+
+    def test_retention_cleanup(self):
+        self.consent()
+        self.search()
+        self.app.db.execute("UPDATE users SET touched=?", (time.time() - 31*86400,))
+        self.app.db.commit()
+        self.app.last_cleanup = 0
+        self.app.cleanup()
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 0)
+
+    def test_missing_database_recovers(self):
+        self.consent()
+        self.index.path = self.path / "missing.db"
+        self.search()
+        self.assertIn("hali tayyor emas", self.messages()[-1]["text"])
+        self.assertFalse(self.index.path.exists())
+        self.index.path = self.path / "listings.db"
+        self.send(action="go")
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 5)
+
+    def test_stats_admin_only(self):
+        self.consent(1)
+        self.app.admins = {2}
+        self.send(1, text="/stats")
+        self.assertNotIn("Participants:", self.messages()[-1]["text"])
+        self.send(2, text="/stats")
+        self.assertIn("Participants: 1", self.messages()[-1]["text"])
+
+    def test_malformed_callbacks_do_not_crash(self):
+        self.consent()
+        for action in ["d:-1", "d:500", "r:100", "b:1", "b:NaN:300", "page:x:y", "vote:foo:whatever"]:
+            self.send(action=action)
+
+    def test_restart_retains_filters(self):
+        self.consent()
+        self.send(text="/budget 400 600")
+        other = bot.Bot(self.api, self.path / "bot.db", self.index, self.cfg)
+        self.addCleanup(other.db.close)
+        row = other.db.execute("SELECT filters FROM users WHERE id=1").fetchone()
+        self.assertEqual(json.loads(row[0])["price_max_usd"], 600)
+
+    def test_poll_offset_after_success_and_permanent_failure(self):
+        calls = []
+        def api_call(method, **params):
+            if method == "getUpdates":
+                calls.append(params["offset"])
+                if len(calls) == 1:
+                    return [{"update_id": 10}, {"update_id": 11}]
+                raise KeyboardInterrupt
+        self.app.api.call = api_call
+        with patch.object(self.app, "handle", side_effect=[None, bot.APIError(403)]):
+            with self.assertRaises(KeyboardInterrupt):
+                self.app.poll()
+        self.assertEqual(calls, [0, 12])
+        self.assertEqual(self.app.db.execute("SELECT value FROM state WHERE key='offset'").fetchone()[0], 12)
+
+    def test_transient_failure_does_not_ack_update(self):
+        offsets = []
+        def api_call(method, **params):
+            offsets.append(params["offset"])
+            if len(offsets) > 2:
+                raise KeyboardInterrupt
+            return [{"update_id": 20}]
+        self.app.api.call = api_call
+        with patch.object(self.app, "handle", side_effect=[bot.APIError(429, 1), None]), patch("bot.time.sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                self.app.poll()
+        self.assertEqual(offsets, [0, 0, 21])
+
+    def test_wizard_multiple_selections_and_custom_budget(self):
+        self.consent()
+        self.send(action="new")
+        self.send(action="d:0")
+        self.send(action="d:6")
+        self.send(action="rooms")
+        self.send(action="r:1")
+        self.send(action="r:2")
+        self.send(action="budget")
+        self.send(action="custom")
+        self.send(text="300 500")
+        filters = json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
+        self.assertEqual(filters["districts"], ["Bektemir", "Shayxontohur"])
+        self.assertEqual(filters["rooms"], [1,2])
+        self.assertEqual(filters["price_max_usd"], 500)
+        self.assertIn("Qidiruv sozlamalarini", self.messages()[-1]["text"])
+        self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 0)
+        self.send(action="go")
+        self.assertIn("1/5", self.messages()[-1]["text"])
+
+    def test_reader_marked_gone_excluded(self):
+        self.db.execute("UPDATE listings SET unavailable=1 WHERE msg_id=1")
+        self.db.commit()
+        self.assertEqual(len(self.index.search(self.cfg["filter"])), 4)
+
+    def test_custom_negative_budget_rejected(self):
+        self.consent()
+        self.send(action="custom")
+        self.send(text="-300 500")
+        self.assertIn("/budget", self.messages()[-1]["text"])
+
+    def test_wrong_token_webhook_and_poll_conflict_fail_closed(self):
+        with patch.dict("os.environ", {"BOT_TOKEN": "123:fake", "BOT_USERNAME": "kalitapp"}):
+            with patch.object(bot.TelegramAPI, "call", return_value={"username": "another_bot"}):
+                with self.assertRaisesRegex(SystemExit, "different bot"):
+                    bot.main()
+            with patch.object(bot.TelegramAPI, "call", side_effect=[{"username": "kalitapp"}, {"url": "https://example.com/hook"}]):
+                with self.assertRaisesRegex(SystemExit, "active webhook"):
+                    bot.main()
+        self.app.api.call = lambda *a, **kw: (_ for _ in ()).throw(bot.APIError(409))
+        with self.assertRaisesRegex(RuntimeError, "409"):
+            self.app.poll()
+
+    def test_transport_errors_do_not_expose_token(self):
+        from urllib.error import URLError
+        api = bot.TelegramAPI("123:secret_token")
+        with patch("bot.urlopen", side_effect=URLError("https://api.telegram.org/bot123:secret_token/test")):
+            with self.assertRaises(bot.APIError) as caught:
+                api.call("getMe")
+        self.assertNotIn("secret_token", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

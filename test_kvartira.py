@@ -11,6 +11,9 @@ import main
 from parser import parse
 
 CASES = [
+    ("Shayxontohur kvartira ijaraga 2/1/9 351$ EGASI +998 90 111 22 01",
+     dict(rooms=2, floor="1/9", price_uzs=4_457_700)),
+    ("Chilonzor 2 xona kvartira ijaraga 5/9 400$", dict(rooms=2, floor="5/9", price_uzs=5_080_000)),
     ("🏠 Manzil: Olmazor tumani\nXonalar: 3\nNarxi: 450$\nTel: +998 90 111 22 33 EGASI",
      dict(district="Olmazor", rooms=3, price_uzs=5_715_000, phones=["+998901112233"], claims_owner=True, shared=False)),
     ("Mirzo Ulugbek tumani Geofizika 3/3/4 Oila zaks Narxi 250$ 971112233",
@@ -52,6 +55,26 @@ CASES = [
     ("Ijaraga 2 xona, 9 qavatli uyning 4-qavati, Sergeli, 3 mln", dict(rooms=2, floor="4/9")),
     ("Kvartira ijaraga Chilonzor 2 xona 400$ oilaga, 1 kishiga ham 901112233", dict(per_person=False)),
     ("Kvartira ijaraga Chilonzor 2 xona, 1 kishiga 900 ming 901112233", dict(per_person=True)),
+    # December 26: mixed orthography, English, price qualifiers, ambiguous prices.
+    ("Чилoнзор 2х комнатная квартира 350$", dict(district="Chilonzor", rooms=2, price_uzs=4_445_000)),
+    ("Yunusobod 2 bedroom apartment for rent $450", dict(district="Yunusobod", rooms=2, price_uzs=5_715_000)),
+    ("Сдаю 2х комнатную, Юнусабад. Цeна: $400", dict(district="Yunusobod", rooms=2, price_uzs=5_080_000)),
+    ("Yangi-xayot, 3 xonali uy ijara, narh 5 mln", dict(district="Yangihayot", rooms=3, price_uzs=5_000_000)),
+    ("Sergeli 2x xona ijaraga narxi 400$ depozit 100$", dict(district="Sergeli", rooms=2, price_uzs=5_080_000)),
+    ("Mirabad 2 rooms for rent deposit $200 price $450", dict(price_uzs=5_715_000, rooms=2, district="Mirobod")),
+    ("Olmazor 2 xona ijara 900 ming odam boshiga", dict(per_person=True)),
+    ("Юнусабад, 2-комн квартира, 100$ с чел.", dict(per_person=True)),
+    ("Toshkent, Chilonzor 2 bedroom shared flat 300$", dict(shared=True)),
+    ("Looking for 2 bedroom apartment in Mirabad", dict(skip="wanted")),
+    ("Mirabad apartment for sale 50 000$", dict(skip="sale")),
+    ("Chilonzor, apartment 20$ per day", dict(skip="daily")),
+    ("Shayxontohur apartment already rented", dict(skip="rented")),
+    ("Mirobod 2 xonali ijara narxi 300–500$", dict(price_uzs=None)),
+    ("Sergeli квартира, rooms: 2, price: negotiable", dict(rooms=2, price_uzs=None)),
+    ("Yunusbad ijara 2 xona $400", dict(district="Yunusobod", rooms=2)),
+    ("Yakasaray kvartira 3 xona 600$", dict(district="Yakkasaroy", rooms=3)),
+    ("Чилонзор туман 2 хона 4 000 000 сўм ижара", dict(district="Chilonzor", rooms=2, price_uzs=4_000_000)),
+
 ]
 
 
@@ -95,12 +118,14 @@ class FakeClient:
             raise ValueError("no such channel")
         return NS(username=name, id=1)
 
-    async def iter_messages(self, entity, min_id=0, limit=None):
-        for m in sorted(self.posts.get(entity.username, []), key=lambda m: -m.id):
-            if m.id > min_id:
-                yield m
+    async def iter_messages(self, entity, min_id=0, limit=None, reverse=False):
+        rows = sorted((m for m in self.posts.get(entity.username, []) if m.id > min_id), key=lambda m: m.id, reverse=not reverse)
+        for m in rows[:limit]:
+            yield m
 
     async def get_messages(self, name, ids):
+        if isinstance(ids, list):
+            return [next((m for m in self.posts[name] if m.id == n), None) for n in ids]
         return next((m for m in self.posts[name] if m.id == ids), None)
 
     async def send_message(self, to, text, link_preview=False):
@@ -191,19 +216,40 @@ def test_ranking():
     print("ranking: ok")
 
 
+async def test_refresh():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = main.open_db(Path(tmp)/"test.db")
+        cfg = tomllib.loads(Path("config.toml").read_text())
+        now = datetime.now(timezone.utc)
+        for i in (1,2,3):
+            main.save(db,"example",i,now.isoformat(),f"https://t.me/example/{i}","Chilonzor 2 xona ijara 400$",12071)
+        db.commit()
+        client = FakeClient({"example":[NS(id=1,raw_text="Chilonzor 2 xona ijara 450$"), NS(id=3,raw_text="Kvartira ijaraga berildi")]})
+        await main.refresh_channel(client,db,"example",cfg)
+        rows = db.execute("SELECT * FROM listings ORDER BY msg_id").fetchall()
+        assert rows[0]["price_uzs"] == int(450*cfg["scan"]["usd_rate"]) and rows[0]["checked_at"]
+        assert rows[1]["unavailable"] and rows[2]["unavailable"]
+        db.close()
+    print("edited/deleted source refresh: ok")
+
+
 async def test_flood():
-    calls, real = [], main.read_channel
+    calls, real, refresh = [], main.read_channel, main.refresh_channel
 
     async def flaky(client, db, channel, cfg):
         calls.append(channel)
         if len(calls) == 1:
             raise main.errors.FloodWaitError(request=None, capture=1)
         return main.Counter(rental=1)
+    async def no_refresh(*args):
+        return None
     main.read_channel = flaky
+    main.refresh_channel = no_refresh
     try:
         total = await main.read_all(None, None, {"scan": {"channels": ["x"]}}, quiet=True)
     finally:
         main.read_channel = real
+        main.refresh_channel = refresh
     assert calls == ["x", "x"] and total["rental"] == 1
     print("flood wait: ok")
 
@@ -357,7 +403,9 @@ if __name__ == "__main__":
     wrong = test_parser()
     asyncio.run(test_flow())
     asyncio.run(test_flood())
+    asyncio.run(test_refresh())
     asyncio.run(test_find())
     asyncio.run(test_server_login())
     test_ranking()
     raise SystemExit(bool(wrong))
+

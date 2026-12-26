@@ -62,3 +62,28 @@ Start command: `DATA_DIR=/data .venv/bin/python -u main.py watch`, with a disk a
 3. When the log says "Logged in", delete `TG_CODE` and `TG_PASSWORD`.
 
 The log always says what it is waiting for. To cancel the login: Telegram > Settings > Devices > Kvartira server.
+
+
+## Public research bot: @kalitapp
+
+The optional `bot.py` worker adds Uzbek/Russian onboarding, consent, per-user
+a guided filter wizard, one editable result card with Next/Previous and original public-post links, and research
+feedback buttons. Contacts and full post text stay out of bot replies. The reader's
+Saved Messages flow remains available independently.
+
+See [DEPLOY.md](DEPLOY.md) for the existing LivOps service cutover, required secrets,
+participant restrictions, live checks, limits and rollback. Run `worker.py` to start
+both the reader and bot against the same persistent disk. `bot.py` uses the Bot API
+and does not open your personal Telegram session.
+
+Bot commands: `/start`, `/search`, `/budget 300 500`, `/lang`, `/privacy`, `/delete`,
+`/id`; `/stats` is restricted to `BOT_ADMIN_IDS`. Public access is enabled when
+`BOT_ALLOWED_USER_IDS` is empty. A participant must agree before using the search.
+
+### Kalit v2 (December 26, 2026)
+
+Language → apartment search → district(s) → room count(s) → budget → confirmation
+→ one editable result card. The reader maintains a rolling index instead of scanning
+all sources again for each user. The currency reference is configured in `config.toml`.
+See [LANGUAGE.md](LANGUAGE.md) for the language test matrix, limitations, and rollout
+quality gates. No external AI API is called.
