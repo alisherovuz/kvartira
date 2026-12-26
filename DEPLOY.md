@@ -32,8 +32,19 @@ If LivOps detects the new Dockerfile, choose Docker deployment instead; its CMD
 already runs `worker.py`. Mount the same persistent disk at `/data` and supply the
 same secrets. Do not run a second instance against the same Telegram bot/session.
 
-`worker.py` runs both processes and stops the other if either exits, allowing the
-hosting restart policy to recover the pair. Configure the host to restart on failure.
+`worker.py` runs both processes and restarts each one on its own: a reader crash
+never takes the public bot down. Waits grow from 2 to 60 s (bot) and 10 to 300 s (reader).
+
+**Memory.** Telethon needs about 185 MB while Python compiles it, about 50 MB afterwards.
+Install with precompiled files, or every start pays the large figure:
+
+```sh
+rm -rf .venv && python -m venv --copies .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m compileall -q -f --invalidation-mode unchecked-hash .venv/lib
+```
+
+`bot.py` must never import `main.py` or telethon; shared rules live in `core.py`
+(a test checks this). 512 MB is enough; `no_capacity` on deploy means the server has
+no free slot of the chosen size, so do not pick 2 GB.
 There is no inbound web server. Do not add an HTTP health check for this worker.
 
 On the first start, parser version 4 reparses the recent search window in bounded batches with expanded multilingual rules and the updated CBU reference rate (25 Dec 2026). SQLite adds availability/check timestamps and source health without removing existing participant records.

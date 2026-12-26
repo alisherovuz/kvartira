@@ -18,6 +18,7 @@ import re
 import sqlite3
 import statistics
 import sys
+import time
 import tomllib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,7 @@ from dotenv import load_dotenv
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 
+from core import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from finder import find
 from parser import contact, landmark, normalise, parse
 from server_login import server_client
@@ -35,7 +37,6 @@ from server_login import server_client
 HERE = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
 DB_FILE = DATA / "listings.db"
-PARSER_VERSION = 4             # raise it when parser.py changes: saved posts are then read again
 FIELDS = ["channel", "msg_id", "posted", "link", "text", "fingerprint", "district", "rooms", "floor",
           "price_uzs", "price_text", "per_person", "shared", "phones", "audience", "fee_mentioned", "claims_owner"]
 
@@ -113,73 +114,6 @@ def save(db, channel, msg_id, posted, link, text, usd_rate):
     return None
 
 
-# ---------- same flat? makler? ----------
-def same_flat(a, b):
-    if a["fingerprint"] == b["fingerprint"]:
-        return True
-    for key in ("district", "rooms", "floor"):
-        if a[key] and b[key] and a[key] != b[key]:
-            return False
-    if not (a["district"] and b["district"] and a["rooms"] and b["rooms"]):
-        return False
-    if not (a["price_uzs"] and b["price_uzs"]):
-        return False
-    # A shared contact alone cannot establish that two ads describe the same flat.
-    near_price = abs(a["price_uzs"] - b["price_uzs"]) <= 0.05 * max(a["price_uzs"], b["price_uzs"])
-    return bool(a["floor"] and b["floor"] and near_price)
-
-
-def flats_per_phone(rows, cap=None):
-    """How many different flats each phone number has advertised, over all channels."""
-    groups = defaultdict(list)
-    for r in rows:
-        for phone in json.loads(r["phones"]):
-            if cap is not None and len(groups[phone]) >= cap:
-                continue
-            if not any(same_flat(r, other) for other in groups[phone]):
-                groups[phone].append(r)
-    return {phone: len(flats) for phone, flats in groups.items()}
-
-
-def judge(row, counts, makler_from=3):
-    """Returns (label, reason). The word 'maklersiz' alone never makes a post 'owner'."""
-    phones = json.loads(row["phones"])
-    most = max((counts.get(p, 1) for p in phones), default=0)
-    if row["fee_mentioned"]:
-        return "makler", "post mentions a fee"
-    if most >= makler_from:
-        return "makler", f"same number on {most} different flats"
-    if not phones:
-        return "unclear", "no phone number in the post"
-    if most == 1 and row["claims_owner"]:
-        return "owner", "number seen on 1 flat, post says owner/no makler"
-    return "unclear", f"number seen on {most} flat{'s' if most > 1 else ''}"
-
-
-# ---------- filter ----------
-def matches(row, f, usd_rate):
-    """True = fits, None = something important is missing, False = does not fit."""
-    if "unavailable" in row.keys() and row["unavailable"]:
-        return False
-    if f["whole_flat_only"] and (row["per_person"] or row["shared"]):
-        return False
-    district = row["district"] or landmark(row["text"])
-    if f["districts"] and district and district not in f["districts"]:
-        return False
-    if f["districts"] and not district and f["skip_unknown_district"]:
-        return False
-    if f["rooms"] and row["rooms"] and row["rooms"] not in f["rooms"]:
-        return False
-    if row["price_uzs"] and not (
-            int(f["price_min_usd"] * usd_rate) <= row["price_uzs"] <= int(f["price_max_usd"] * usd_rate)):
-        return False
-    audience = json.loads(row["audience"])
-    if f["for_whom"] and audience and f["for_whom"] not in audience:
-        return False
-    missing = (f["districts"] and not district) or (f["rooms"] and not row["rooms"]) or not row["price_uzs"]
-    return None if missing else True
-
-
 def results(db, cfg, only_new=False):
     since = (datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])).isoformat()
     everything = db.execute("SELECT * FROM listings ORDER BY posted DESC").fetchall()
@@ -248,11 +182,24 @@ def card(row, fit, label, why, usd_rate, everything=()):
 
 
 # ---------- Telegram ----------
+ENTITY_HOURS = 6
+
+
+async def channel_entity(client, channel):
+    """Looking a username up is one of the calls Telegram limits hardest, so do it every few hours, not every scan."""
+    cache = client.__dict__.setdefault("kvartira_entities", {})
+    entity, stamp = cache.get(channel, (None, 0))
+    if entity is None or time.monotonic() - stamp > ENTITY_HOURS * 3600:
+        entity = await client.get_entity(int(channel) if channel.lstrip("-").isdigit() else channel)
+        cache[channel] = (entity, time.monotonic())
+    return entity
+
+
 async def read_channel(client, db, channel, cfg):
     row = db.execute("SELECT last_id FROM progress WHERE channel = ?", (channel,)).fetchone()
     last_id = row["last_id"] if row else 0
     since = datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])
-    entity = await client.get_entity(int(channel) if channel.lstrip("-").isdigit() else channel)
+    entity = await channel_entity(client, channel)
     username = getattr(entity, "username", None)
     tally, newest = Counter(), last_id
     # Backfill newest first. Once a checkpoint exists, catch up oldest-first so
@@ -269,6 +216,8 @@ async def read_channel(client, db, channel, cfg):
         tally[save(db, channel, m.id, m.date.isoformat(), link, m.raw_text, cfg["scan"]["usd_rate"]) or "rental"] += 1
         db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
                    (datetime.now(timezone.utc).isoformat(), channel, m.id))
+        if sum(tally.values()) % 100 == 0:
+            db.commit()            # do not hold the database while waiting for the next page from Telegram
     db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?)", (channel, newest))
     db.execute("INSERT OR REPLACE INTO source_health VALUES (?, ?)", (channel, datetime.now(timezone.utc).isoformat()))
     db.execute("INSERT OR IGNORE INTO tally VALUES (?, 0, 0)", (channel,))
@@ -312,6 +261,12 @@ async def refresh_channel(client, db, channel, cfg, limit=12):
                            (checked,channel,row["msg_id"]))
 
 
+def undo(db):
+    """A failed channel must not leave a half-finished write that locks the database."""
+    if db is not None and db.in_transaction:
+        db.rollback()
+
+
 async def read_all(client, db, cfg, quiet=False):
     total = Counter()
     for channel in cfg["scan"]["channels"]:
@@ -327,9 +282,13 @@ async def read_all(client, db, cfg, quiet=False):
             if not quiet:
                 print(f"  {channel}: {tally['rental']} rentals, {sum(tally.values()) - tally['rental']} other posts")
         except errors.FloodWaitError as e:
+            undo(db)
             print(f"  {channel}: skipped this round, Telegram asked for another {e.seconds}s")
             await asyncio.sleep(e.seconds + 5)
-        except (ValueError, ConnectionError, errors.RPCError) as e:
+        except (ValueError, OSError, sqlite3.OperationalError, errors.RPCError) as e:
+            undo(db)
+            if client:
+                client.__dict__.get("kvartira_entities", {}).pop(channel, None)      # renamed or closed: look it up again
             print(f"  {channel}: could not read ({type(e).__name__}). Check the name, or join it first.")
         await asyncio.sleep(random.uniform(1.5, 3.5))      # stay gentle on the account
     return total
@@ -522,8 +481,11 @@ async def run(mode, cfg, db):
         if mode == "watch" and os.getenv("BOT_TOKEN") and not cfg["scan"].get("notify_owner", False):
             print("Kalit index-only reader; no personal Saved Messages", flush=True)
             while True:
+                started = time.monotonic()
                 await read_all(client, db, cfg, quiet=True)
-                print("Source scan completed", flush=True)
+                if not client.is_connected():       # telethon gave up reconnecting: a fresh process fixes it
+                    raise SystemExit("Telegram connection lost, restarting the reader")
+                print(f"Source scan completed in {time.monotonic() - started:.0f}s", flush=True)
                 await asyncio.sleep(cfg["scan"]["check_every_minutes"] * 60)
         new_search = changed(db, "filter", cfg["filter"])
         if new_search:

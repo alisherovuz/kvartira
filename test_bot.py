@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import bot
 import main
@@ -431,12 +432,66 @@ class BotTests(unittest.TestCase):
             self.app.poll()
 
     def test_transport_errors_do_not_expose_token(self):
-        from urllib.error import URLError
         api = bot.TelegramAPI("123:secret_token")
-        with patch("bot.urlopen", side_effect=URLError("https://api.telegram.org/bot123:secret_token/test")):
+        with patch("bot.http.client.HTTPSConnection.request", side_effect=OSError("/bot123:secret_token/test")):
             with self.assertRaises(bot.APIError) as caught:
                 api.call("getMe")
         self.assertNotIn("secret_token", str(caught.exception))
+
+    def test_idle_connection_is_reopened_once(self):
+        api, answer = bot.TelegramAPI("1:x"), MagicMock(status=200)
+        answer.read.return_value = b'{"ok": true, "result": 7}'
+        old, new = MagicMock(), MagicMock()
+        old.getresponse.side_effect = bot.http.client.RemoteDisconnected()
+        new.getresponse.return_value = answer
+        api.local.connection = old
+        with patch("bot.http.client.HTTPSConnection", return_value=new):
+            self.assertEqual(api.call("getMe"), 7)
+        new.getresponse.side_effect = TimeoutError()          # may have been delivered: never send it twice
+        with patch("bot.http.client.HTTPSConnection") as again, self.assertRaises(bot.APIError):
+            api.call("sendMessage")
+        again.assert_not_called()
+
+    def test_broken_update_is_skipped_not_repeated_forever(self):
+        offsets = []
+
+        def api_call(method, **params):
+            offsets.append(params["offset"])
+            if len(offsets) > 1:
+                raise KeyboardInterrupt
+            return [{"update_id": 30}]
+        self.app.api.call = api_call
+        with patch.object(self.app, "handle", side_effect=KeyError("x")), self.assertRaises(KeyboardInterrupt):
+            self.app.poll()
+        self.assertEqual(offsets, [0, 31])
+
+    def test_pool_keeps_order_per_person_and_slow_person_does_not_block(self):
+        seen, gate = [], threading.Event()
+
+        class Slow:
+            def handle(self, update):
+                uid = update["message"]["from"]["id"]
+                if uid == 1:
+                    gate.wait(5)
+                seen.append((uid, update["update_id"]))
+                if uid == 2 and update["update_id"] == 13:
+                    gate.set()
+        pool = bot.Pool(Slow, size=2)
+        for n, uid in enumerate((1, 1, 2, 2), start=10):
+            pool.submit({"update_id": n, "message": {"from": {"id": uid}}})
+        pool.close()
+        self.assertEqual(seen, [(2, 12), (2, 13), (1, 10), (1, 11)])
+
+    def test_real_bots_share_the_state_database_between_threads(self):
+        pool = bot.Pool(lambda: bot.Bot(self.api, self.path / "bot.db", self.index, self.cfg))
+        for uid in range(1, 21):
+            for action in ("agree:uz", "d:6", "r:2", "b:300:500", "go"):
+                sender = {"id": uid}
+                pool.submit({"update_id": 1, "callback_query": {"id": "c", "from": sender, "data": action,
+                             "message": {"message_id": 1, "chat": {"id": uid, "type": "private"}}}})
+        pool.close(30)
+        rows = self.app.db.execute("SELECT status, COUNT(*) FROM search_events GROUP BY status").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("ok", 20)])
 
 
 if __name__ == "__main__":

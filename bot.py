@@ -1,22 +1,24 @@
 """Kalit research bot. Uses Bot API; never opens the owner's Telegram session."""
 import copy
+import http.client
 import json
 import logging
 import os
+import queue
 import re
+import signal
 import sqlite3
+import threading
 import time
 import tomllib
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 from analytics import Analytics
 from claude_api import ClaudeAudit, format_audit
-from main import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
+from core import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from parser import DISTRICTS, landmark, normalise
 
 HERE = Path(__file__).parent
@@ -124,27 +126,44 @@ class APIError(Exception):
 
 
 class TelegramAPI:
+    """Keeps one open connection per thread: a new TLS handshake for every call made each tap slow."""
+    HOST = "api.telegram.org"
+
     def __init__(self, token):
         self.token = token
+        self.local = threading.local()
+
+    def request(self, method, body):
+        for last_try in (False, True):
+            connection = getattr(self.local, "connection", None)
+            reused = connection is not None
+            if not reused:
+                connection = self.local.connection = http.client.HTTPSConnection(self.HOST, timeout=40)
+            try:
+                connection.request("POST", f"/bot{self.token}/{method}", body, {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                return response.status, response.read()
+            except (http.client.HTTPException, OSError) as error:
+                connection.close()
+                self.local.connection = None
+                # Telegram closes idle connections. Only then is it safe to send the same call again.
+                idle_closed = isinstance(error, (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError))
+                if last_try or not (reused and idle_closed):
+                    raise APIError(503) from None
 
     def call(self, method, **params):
-        request = Request(f"https://api.telegram.org/bot{self.token}/{method}",
-                          data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
+        status, raw = self.request(method, json.dumps(params).encode())
         try:
-            with urlopen(request, timeout=40) as response:
-                data = json.load(response)
-        except HTTPError as error:
-            try:
-                data = json.loads(error.read())
-            except (ValueError, OSError):
-                data = {}
-            failure = APIError(error.code, data.get("parameters", {}).get("retry_after", 3))
+            data = json.loads(raw)
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if status != 200 or not data.get("ok"):
+            code = status if status != 200 else data.get("error_code", 503)
+            failure = APIError(code, (data.get("parameters") or {}).get("retry_after", 3))
             failure.not_modified = "message is not modified" in data.get("description", "").lower()
-            raise failure from None
-        except (URLError, TimeoutError, OSError, ValueError):
-            raise APIError(503) from None
-        if not data.get("ok"):
-            raise APIError(data.get("error_code", 503), data.get("parameters", {}).get("retry_after", 3))
+            raise failure
         return data["result"]
 
 
@@ -174,6 +193,7 @@ class SearchIndex:
         self.loaded = -1000
         self.rows, self.counts = [], {}
         self.sources = None
+        self.lock = threading.Lock()
 
     def search(self, filters):
         since = (datetime.now(timezone.utc) - timedelta(days=self.cfg["scan"]["days"])).isoformat()
@@ -185,12 +205,13 @@ class SearchIndex:
                 raise sqlite3.OperationalError("listing index is upgrading")
             columns = {r[1] for r in db.execute("PRAGMA table_info(listings)")}
             available = " AND unavailable=0" if "unavailable" in columns else ""
-            if not self.loaded or time.monotonic() - self.loaded > 300:
-                # Broker estimation needs contact frequencies, not full raw post text.
-                self.counts = flats_per_phone(db.execute(
-                    "SELECT phones, fingerprint, district, rooms, floor, price_uzs FROM listings WHERE posted>=?" + available, (since,)),
-                    cap=self.cfg["scan"]["makler_from"])
-                self.loaded = time.monotonic()
+            with self.lock:              # one worker counts, the others wait for it instead of repeating it
+                if not self.loaded or time.monotonic() - self.loaded > 300:
+                    # Broker estimation needs contact frequencies, not full raw post text.
+                    self.counts = flats_per_phone(db.execute(
+                        "SELECT phones, fingerprint, district, rooms, floor, price_uzs FROM listings WHERE posted>=?" + available, (since,)),
+                        cap=self.cfg["scan"]["makler_from"])
+                    self.loaded = time.monotonic()
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='source_health'").fetchone():
                 cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
                 self.sources = sum(r["channel"] in self.cfg["scan"]["channels"] for r in db.execute(
@@ -238,7 +259,9 @@ class Bot:
     def __init__(self, api, state_path, index, cfg, allowed=(), admins=()):
         self.api, self.index, self.cfg = api, index, cfg
         self.allowed, self.admins = set(allowed), set(admins)
-        self.db = sqlite3.connect(state_path)
+        self.db = sqlite3.connect(state_path, timeout=15)
+        self.db.execute("PRAGMA journal_mode=WAL")      # several workers share this file
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, lang TEXT NOT NULL,
@@ -633,7 +656,7 @@ class Bot:
             self.db.execute("UPDATE users SET filters=? WHERE id=?",(json.dumps(filters),uid))
         self.show_step(uid,lang,filters,step,mid)
 
-    def poll(self):
+    def poll(self, pool=None):
         row = self.db.execute("SELECT value FROM state WHERE key='offset'").fetchone()
         offset = row[0] if row else 0
         while True:
@@ -642,11 +665,18 @@ class Bot:
                 updates = self.api.call("getUpdates", offset=offset, timeout=25, allowed_updates=["message", "callback_query"])
                 for update in updates:
                     try:
-                        self.handle(update)
+                        if pool:
+                            pool.submit(update)
+                        else:
+                            self.handle(update)
                     except APIError as error:
                         if error.code not in (400, 403):
                             raise
                         LOG.warning("Cannot reply to update: status %s", error.code)
+                    except sqlite3.OperationalError:
+                        raise
+                    except Exception as error:      # skip it, or the same update would crash every restart
+                        report(error)
                     offset = update["update_id"] + 1
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO state VALUES('offset',?)", (offset,))
@@ -658,6 +688,63 @@ class Bot:
             except sqlite3.OperationalError:
                 LOG.warning("Database busy/unavailable; retrying")
                 time.sleep(3)
+
+
+def report(error):
+    """Type and place only: an exception text could contain something a user wrote."""
+    trace = error.__traceback__
+    while trace and trace.tb_next:
+        trace = trace.tb_next
+    LOG.error("Update skipped: %s at line %s", type(error).__name__, trace.tb_lineno if trace else "?")
+
+
+class Pool:
+    """Handles different people at the same time and each person's taps in order.
+    Every thread has its own Bot and database connection. A person always gets the same thread.
+    """
+    def __init__(self, make, size=4):
+        self.make = make
+        self.queues = [queue.Queue() for _ in range(size)]
+        self.threads = [threading.Thread(target=self.work, args=(q,), daemon=True) for q in self.queues]
+        for thread in self.threads:
+            thread.start()
+
+    def submit(self, update):
+        sender = (update.get("callback_query") or update.get("message") or {}).get("from") or {}
+        self.queues[sender.get("id", 0) % len(self.queues)].put(update)
+
+    def work(self, inbox):
+        app = None
+        while True:
+            update = inbox.get()
+            if update is None:
+                return
+            for attempt in range(3):
+                try:
+                    app = app or self.make()
+                    app.handle(update)
+                    break
+                except APIError as error:
+                    if error.code in (400, 401, 403, 404):
+                        LOG.warning("Cannot reply to update: status %s", error.code)
+                        break
+                    time.sleep(min(error.retry_after, 30))
+                except sqlite3.OperationalError:
+                    LOG.warning("Database busy; retrying")
+                    time.sleep(1)
+                except Exception as error:
+                    report(error)
+                    break
+            else:
+                LOG.error("Update dropped after 3 tries")
+
+    def close(self, seconds=8):
+        """Finish the taps already received before a restart."""
+        for inbox in self.queues:
+            inbox.put(None)
+        deadline = time.monotonic() + seconds
+        for thread in self.threads:
+            thread.join(max(0, deadline - time.monotonic()))
 
 
 def ids(value):
@@ -691,10 +778,22 @@ def main():
             raise SystemExit("BOT_TOKEN belongs to a different bot. Check BOT_USERNAME and the token.")
         if api.call("getWebhookInfo").get("url"):
             raise SystemExit("This bot has an active webhook. Remove it deliberately before using polling.")
-        app = Bot(api, data / "bot.db", SearchIndex(data / "listings.db", cfg), cfg,
-                  ids(os.getenv("BOT_ALLOWED_USER_IDS", "")), ids(os.getenv("BOT_ADMIN_IDS", "")))
+        index = SearchIndex(data / "listings.db", cfg)
+        allowed, admins = ids(os.getenv("BOT_ALLOWED_USER_IDS", "")), ids(os.getenv("BOT_ADMIN_IDS", ""))
+        app = Bot(api, data / "bot.db", index, cfg, allowed, admins)
+
+        def make():
+            worker = Bot(api, data / "bot.db", index, cfg, allowed, admins)
+            worker.claude_audit = app.claude_audit
+            return worker
+
+        pool = Pool(make)
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
         LOG.info("@%s ready; %s access", expected, "selected participant" if app.allowed else "public")
-        app.poll()
+        try:
+            app.poll(pool)
+        finally:
+            pool.close()
     except APIError as error:
         raise SystemExit(f"Bot startup failed: Telegram status {error.code}.") from None
     except KeyboardInterrupt:
