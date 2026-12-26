@@ -36,8 +36,7 @@ same secrets. Do not run a second instance against the same Telegram bot/session
 hosting restart policy to recover the pair. Configure the host to restart on failure.
 There is no inbound web server. Do not add an HTTP health check for this worker.
 
-On the first start, parser version 3 reparses saved posts and fixes prices where a
-floor notation touched the amount (`2/1/9 351$` was incorrectly read as `$9,351`).
+On the first start, parser version 4 reparses saved posts with expanded multilingual rules and the updated CBU reference rate (25 Dec 2026). SQLite adds availability/check timestamps and source health without removing existing participant records.
 This may briefly delay the first reader scan. Bot users see a temporary wait message
 if the database is not ready or is locked; they can search again.
 
@@ -46,11 +45,11 @@ if the database is not ready or is locked; they can search again.
 1. Logs should contain `@kalitapp ready; public access` (or selected participant
    access), and the reader should continue its ordinary scan messages.
 2. Open https://t.me/kalitapp from a test account, send `/start`, choose a language,
-   agree to participate, set district/rooms/budget, and search.
+   agree to participate, select districts, rooms, budget, confirm, then search.
 3. Open a source link; check the parsed district, rooms, price and availability
    against that post. A listing's presence in the database does not prove it is
    still available. The displayed rate is the configured approximate USD rate.
-4. Rate a result, check pagination, then use a second account with different
+4. Check Next/Previous edits the same message, report a gone result, then use a second account with different
    filters. The second account must not inherit the first account's settings.
 5. Use `/id`, add your ID to `BOT_ADMIN_IDS`, restart, then check `/stats`.
 6. Restart the service and confirm login, saved filters and feedback persist.
@@ -69,23 +68,21 @@ DATA_DIR=/data .venv/bin/python -u main.py watch
 ```
 
 This stops the public bot and leaves the reader running. Bot state is in a separate
-`/data/bot.db`; the source listings schema is unchanged. Keep `/data` intact.
+`/data/bot.db`; new listing columns are additive. Restore your backup only if needed; never overwrite the live session. Keep `/data` intact.
 The parser price correction is independent and can stay in place.
 
 ## Study behavior and limits
 
-- Default search is inherited from config.toml: Shayxontohur, two rooms, $300–500,
-  whole flats, likely maklers hidden. Each participant can change these filters.
+- New users choose language, district(s), room count(s), budget and confirm. There is no owner-specific district or room default. Whole flats only; maklers may be included or hidden.
 - Public output uses typed listing fields and validated public source links.
   It does not include stored phone numbers, contact usernames or full post text.
   Private-channel links are excluded. This does not determine source permissions
   or guarantee platform approval; review source and platform requirements separately.
 - Only complete matches from the configured recent window are shown. Search returns
-  up to 100 recent deduplicated results, three at a time. Classification is a rule-based
-  estimate, and repeated phone use is measured within that recent window.
+  up to 100 recent deduplicated results in a single editable card, one option at a time. Explicit district, then date, then broker estimate determine order. Repeated phone use is an estimate within the recent window.
 - Feedback is one current vote per displayed result card. Repeated searches can show
   the same listing again; `/stats` counts card votes, not unique flats or independently
-  verified accuracy. A 'gone' vote records an observation, not a global deletion.
+  verified accuracy. A 'gone' vote hides that link from the reporting user on future searches, not a global deletion.
 - The existing reader still collects data and sends private Saved Messages as before.
   No AI API or additional listing website is introduced by this change.
 - Preferences and Telegram ID expire 30 days after last use; result snapshots and
@@ -93,8 +90,7 @@ The parser price correction is independent and can stay in place.
   removes the participant records immediately. Raw incoming user text is not stored.
   Listing storage and host backups have separate, pre-existing retention behavior.
 - Only one polling bot process is supported. This is a small research pilot, not
-  a benchmarked high-traffic system. Search caches the recent listing window for
-  30 seconds. Outgoing pages are small, and Telegram rate-limit errors are retried.
+  a benchmarked high-traffic system. Search caches the recent listing window for 30 seconds. The reader rotates bounded rechecks of recent cached ads; cached results can still be out of date. Telegram rate-limit errors are retried.
 - Delivery is at least once around crashes/network timeouts: a reply can repeat if
   sending succeeds but the response/offset commit is lost. Offsets persist on disk.
 
@@ -109,3 +105,21 @@ All fixtures are synthetic; the tests do not log into Telegram or use a bot toke
 Live verification requires the hosting session and current secret token.
 
 Bot API reference: https://core.telegram.org/bots/api
+
+## Updating the running LivOps service
+
+The existing deployed branch is `codex/kalit-public-research-bot`. Deploy its latest
+commit with the same start command, mounted disk, and environment variables. If the
+host is already using the two-process supervised shell command, it can remain in
+place. Do not run the new version alongside the existing version.
+
+There are currently 24 configured sources. The result card reports how many were
+successfully read in the last 30 minutes; this is not a promise that every post is
+still available. Review channel permission, quality, and data retention before
+expanding or charging for access.
+
+Local verification:
+```sh
+python test_kvartira.py
+python -m unittest test_bot test_worker -q
+```

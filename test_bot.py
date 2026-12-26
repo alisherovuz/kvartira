@@ -52,8 +52,7 @@ class BotTests(unittest.TestCase):
         self.index.loaded = 0
 
     def send(self, uid=1, text=None, action=None, **kwargs):
-        self.app.recent.clear()
-        message = {"chat": {"id": uid, "type": kwargs.get("chat_type", "private")},
+        message = {"message_id": 42, "chat": {"id": uid, "type": kwargs.get("chat_type", "private")},
                    "from": {"id": uid, "language_code": kwargs.get("language", "uz")}, "text": text or ""}
         update = {"update_id": 100, "message": message}
         if action:
@@ -61,22 +60,34 @@ class BotTests(unittest.TestCase):
         self.app.handle(update)
 
     def consent(self, uid=1):
+        self.send(uid, action="language:uz")
         self.send(uid, action="agree:uz")
 
     def messages(self):
-        return [params for method, params in self.api.calls if method == "sendMessage"]
+        return [params for method, params in self.api.calls if method in ("sendMessage", "editMessageText")]
+
+    def search(self, uid=1):
+        self.send(uid, text="/search")
+        self.send(uid, action="d:6")
+        self.send(uid, action="rooms")
+        self.send(uid, action="r:2")
+        self.send(uid, action="budget")
+        self.send(uid, action="b:300:500")
+        self.send(uid, action="go")
 
     def test_consent_before_search(self):
         self.send(text="/search")
         self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
-        self.assertIn("Roziman", json.dumps(self.messages(), ensure_ascii=False))
+        self.assertIn("Tilni tanlang", json.dumps(self.messages(), ensure_ascii=False))
         self.consent()
         self.send(text="/search")
+        self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 0)
+        self.search()
         self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 1)
 
     def test_no_raw_contacts_or_text_in_public_payload_or_state(self):
         self.consent()
-        self.send(text="/search")
+        self.search()
         payload = json.dumps(self.messages(), ensure_ascii=False)
         self.assertNotIn("+998", payload)
         self.assertNotIn("EGASI", payload)
@@ -141,9 +152,10 @@ class BotTests(unittest.TestCase):
     def test_language_persists(self):
         self.consent()
         self.send(action="lang")
+        self.send(action="language:ru")
         self.assertEqual(self.app.db.execute("SELECT lang FROM users").fetchone()[0], "ru")
         self.send(text="/start")
-        self.assertIn("Настройте", self.messages()[-1]["text"])
+        self.assertIn("найдите квартиру", self.messages()[-1]["text"])
 
     def test_language_can_be_chosen_before_consent(self):
         self.send(action="language:ru")
@@ -160,32 +172,41 @@ class BotTests(unittest.TestCase):
     def test_pagination_and_cross_user_vote_protection(self):
         self.consent(1)
         self.consent(2)
-        self.send(1, text="/search")
+        self.search(1)
         rows = self.app.db.execute("SELECT * FROM cards ORDER BY position").fetchall()
         self.assertEqual(len(rows), 5)
-        self.assertEqual(sum(r["shown"] for r in rows), 3)
+        self.assertEqual(sum(r["shown"] for r in rows), 1)
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        self.assertEqual(self.messages()[-1]["message_id"], 42)
         self.send(2, action=f"vote:{rows[0]['id']}:good")
         self.assertIsNone(self.app.db.execute("SELECT vote FROM cards WHERE id=?", (rows[0]["id"],)).fetchone()[0])
-        self.send(1, action=f"vote:{rows[4]['id']}:good")  # not yet shown
-        self.assertIsNone(self.app.db.execute("SELECT vote FROM cards WHERE id=?", (rows[4]["id"],)).fetchone()[0])
-        self.send(2, action=f"page:{rows[0]['batch']}:3")
-        self.assertEqual(self.app.db.execute("SELECT SUM(shown) FROM cards").fetchone()[0], 3)
-        self.send(1, action=f"page:{rows[0]['batch']}:3")
-        self.assertEqual(self.app.db.execute("SELECT SUM(shown) FROM cards").fetchone()[0], 5)
         self.send(1, action=f"vote:{rows[4]['id']}:good")
-        self.send(1, action=f"vote:{rows[4]['id']}:bad")
-        self.assertEqual(self.app.db.execute("SELECT vote FROM cards WHERE id=?", (rows[4]["id"],)).fetchone()[0], "bad")
+        self.assertIsNone(self.app.db.execute("SELECT vote FROM cards WHERE id=?", (rows[4]["id"],)).fetchone()[0])
+        self.send(2, action=f"page:{rows[0]['batch']}:1")
+        self.assertEqual(self.app.db.execute("SELECT SUM(shown) FROM cards").fetchone()[0], 1)
+        before = len([m for m,_ in self.api.calls if m == "sendMessage"])
+        self.send(1, action=f"page:{rows[0]['batch']}:1")
+        self.assertIn("2/5", self.messages()[-1]["text"])
+        self.send(1, action=f"page:{rows[0]['batch']}:0")
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        self.assertEqual(len([m for m,_ in self.api.calls if m == "sendMessage"]), before)
+        self.assertEqual(self.app.db.execute("SELECT SUM(shown) FROM cards").fetchone()[0], 2)
+        self.send(1, action=f"vote:{rows[0]['id']}:gone")
+        self.assertIn("2/5", self.messages()[-1]["text"])
+        self.search(1)
+        batch = self.app.db.execute("SELECT batch FROM active_batch WHERE user_id=1").fetchone()[0]
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards WHERE batch=?", (batch,)).fetchone()[0], 4)
 
     def test_delete_removes_user_and_feedback(self):
         self.consent()
-        self.send(text="/search")
+        self.search()
         self.send(text="/delete")
         self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
         self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 0)
 
     def test_retention_cleanup(self):
         self.consent()
-        self.send(text="/search")
+        self.search()
         self.app.db.execute("UPDATE users SET touched=?", (time.time() - 31*86400,))
         self.app.db.commit()
         self.app.last_cleanup = 0
@@ -196,11 +217,11 @@ class BotTests(unittest.TestCase):
     def test_missing_database_recovers(self):
         self.consent()
         self.index.path = self.path / "missing.db"
-        self.send(text="/search")
+        self.search()
         self.assertIn("hali tayyor emas", self.messages()[-1]["text"])
         self.assertFalse(self.index.path.exists())
         self.index.path = self.path / "listings.db"
-        self.send(text="/search")
+        self.send(action="go")
         self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 5)
 
     def test_stats_admin_only(self):
@@ -251,6 +272,37 @@ class BotTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.app.poll()
         self.assertEqual(offsets, [0, 0, 21])
+
+    def test_wizard_multiple_selections_and_custom_budget(self):
+        self.consent()
+        self.send(action="new")
+        self.send(action="d:0")
+        self.send(action="d:6")
+        self.send(action="rooms")
+        self.send(action="r:1")
+        self.send(action="r:2")
+        self.send(action="budget")
+        self.send(action="custom")
+        self.send(text="300 500")
+        filters = json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
+        self.assertEqual(filters["districts"], ["Bektemir", "Shayxontohur"])
+        self.assertEqual(filters["rooms"], [1,2])
+        self.assertEqual(filters["price_max_usd"], 500)
+        self.assertIn("Qidiruv sozlamalarini", self.messages()[-1]["text"])
+        self.assertEqual(self.app.db.execute("SELECT searches FROM users").fetchone()[0], 0)
+        self.send(action="go")
+        self.assertIn("1/5", self.messages()[-1]["text"])
+
+    def test_reader_marked_gone_excluded(self):
+        self.db.execute("UPDATE listings SET unavailable=1 WHERE msg_id=1")
+        self.db.commit()
+        self.assertEqual(len(self.index.search(self.cfg["filter"])), 4)
+
+    def test_custom_negative_budget_rejected(self):
+        self.consent()
+        self.send(action="custom")
+        self.send(text="-300 500")
+        self.assertIn("/budget", self.messages()[-1]["text"])
 
     def test_wrong_token_webhook_and_poll_conflict_fail_closed(self):
         with patch.dict("os.environ", {"BOT_TOKEN": "123:fake", "BOT_USERNAME": "kalitapp"}):

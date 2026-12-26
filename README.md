@@ -67,7 +67,7 @@ The log always says what it is waiting for. To cancel the login: Telegram > Sett
 ## Public research bot: @kalitapp
 
 The optional `bot.py` worker adds Uzbek/Russian onboarding, consent, per-user
-filters, paginated listing summaries with original public-post links, and research
+a guided filter wizard, one editable result card with Next/Previous and original public-post links, and research
 feedback buttons. Contacts and full post text stay out of bot replies. The reader's
 Saved Messages flow remains available independently.
 
@@ -79,3 +79,11 @@ and does not open your personal Telegram session.
 Bot commands: `/start`, `/search`, `/budget 300 500`, `/lang`, `/privacy`, `/delete`,
 `/id`; `/stats` is restricted to `BOT_ADMIN_IDS`. Public access is enabled when
 `BOT_ALLOWED_USER_IDS` is empty. A participant must agree before using the search.
+
+### Kalit v2 (December 26, 2026)
+
+Language → apartment search → district(s) → room count(s) → budget → confirmation
+→ one editable result card. The reader maintains a rolling index instead of scanning
+all sources again for each user. The currency reference is configured in `config.toml`.
+See [LANGUAGE.md](LANGUAGE.md) for the language test matrix, limitations, and rollout
+quality gates. No external AI API is called.

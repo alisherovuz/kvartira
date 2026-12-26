@@ -35,20 +35,29 @@ from server_login import server_client
 HERE = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
 DB_FILE = DATA / "listings.db"
-PARSER_VERSION = 3             # raise it when parser.py changes: saved posts are then read again
+PARSER_VERSION = 4             # raise it when parser.py changes: saved posts are then read again
 FIELDS = ["channel", "msg_id", "posted", "link", "text", "fingerprint", "district", "rooms", "floor",
           "price_uzs", "price_text", "per_person", "shared", "phones", "audience", "fee_mentioned", "claims_owner"]
 
 
 # ---------- storage ----------
 def open_db(path=DB_FILE):
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=15)
+    db.execute("PRAGMA journal_mode=WAL")
     db.row_factory = sqlite3.Row
     db.execute(f"CREATE TABLE IF NOT EXISTS listings ({', '.join(FIELDS)}, sent INTEGER DEFAULT 0,"
                " PRIMARY KEY (channel, msg_id))")
     db.execute("CREATE TABLE IF NOT EXISTS settings (key PRIMARY KEY, value)")
     db.execute("CREATE TABLE IF NOT EXISTS tally (channel PRIMARY KEY, posts INTEGER, rentals INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS progress (channel PRIMARY KEY, last_id INTEGER)")
+    columns = {r[1] for r in db.execute("PRAGMA table_info(listings)")}
+    if "unavailable" not in columns:
+        db.execute("ALTER TABLE listings ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0")
+    if "checked_at" not in columns:
+        db.execute("ALTER TABLE listings ADD COLUMN checked_at TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS listings_posted ON listings(posted)")
+    db.execute("CREATE TABLE IF NOT EXISTS source_health (channel PRIMARY KEY, last_success TEXT)")
+    db.commit()
     return db
 
 
@@ -66,8 +75,9 @@ def read_again(db, usd_rate):
     rows = db.execute("SELECT * FROM listings").fetchall()
     for r in rows:
         db.execute("DELETE FROM listings WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
-        if save(db, r["channel"], r["msg_id"], r["posted"], r["link"], r["text"], usd_rate) is None and r["sent"]:
-            db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
+        if save(db, r["channel"], r["msg_id"], r["posted"], r["link"], r["text"], usd_rate) is None:
+            db.execute("UPDATE listings SET sent=?, unavailable=?, checked_at=? WHERE channel=? AND msg_id=?",
+                       (r["sent"], r["unavailable"], r["checked_at"], r["channel"], r["msg_id"]))
     db.commit()
     return len(rows)
 
@@ -92,11 +102,13 @@ def same_flat(a, b):
     for key in ("district", "rooms", "floor"):
         if a[key] and b[key] and a[key] != b[key]:
             return False
-    if a["floor"] and b["floor"]:
-        return True
-    if a["price_uzs"] and b["price_uzs"]:
-        return abs(a["price_uzs"] - b["price_uzs"]) <= 0.15 * max(a["price_uzs"], b["price_uzs"])
-    return True
+    if not (a["district"] and b["district"] and a["rooms"] and b["rooms"]):
+        return False
+    if not (a["price_uzs"] and b["price_uzs"]):
+        return False
+    # A shared contact alone cannot establish that two ads describe the same flat.
+    near_price = abs(a["price_uzs"] - b["price_uzs"]) <= 0.05 * max(a["price_uzs"], b["price_uzs"])
+    return bool(a["floor"] and b["floor"] and near_price)
 
 
 def flats_per_phone(rows):
@@ -127,6 +139,8 @@ def judge(row, counts, makler_from=3):
 # ---------- filter ----------
 def matches(row, f, usd_rate):
     """True = fits, None = something important is missing, False = does not fit."""
+    if "unavailable" in row.keys() and row["unavailable"]:
+        return False
     if f["whole_flat_only"] and (row["per_person"] or row["shared"]):
         return False
     district = row["district"] or landmark(row["text"])
@@ -137,7 +151,7 @@ def matches(row, f, usd_rate):
     if f["rooms"] and row["rooms"] and row["rooms"] not in f["rooms"]:
         return False
     if row["price_uzs"] and not (
-            f["price_min_usd"] * usd_rate * 0.995 <= row["price_uzs"] <= f["price_max_usd"] * usd_rate * 1.005):
+            int(f["price_min_usd"] * usd_rate) <= row["price_uzs"] <= int(f["price_max_usd"] * usd_rate)):
         return False
     audience = json.loads(row["audience"])
     if f["for_whom"] and audience and f["for_whom"] not in audience:
@@ -221,20 +235,61 @@ async def read_channel(client, db, channel, cfg):
     entity = await client.get_entity(int(channel) if channel.lstrip("-").isdigit() else channel)
     username = getattr(entity, "username", None)
     tally, newest = Counter(), last_id
-    async for m in client.iter_messages(entity, min_id=last_id, limit=cfg["scan"]["max_posts_per_channel"]):
-        if m.date < since:
-            break
+    # Backfill newest first. Once a checkpoint exists, catch up oldest-first so
+    # a channel burst cannot silently skip posts above the bounded scan limit.
+    async for m in client.iter_messages(entity, min_id=last_id, limit=cfg["scan"]["max_posts_per_channel"], reverse=bool(last_id)):
         newest = max(newest, m.id)
+        if m.date < since:
+            if not last_id:
+                break
+            continue
         if not m.raw_text:
             continue
         link = f"https://t.me/{username}/{m.id}" if username else f"https://t.me/c/{entity.id}/{m.id}"
         tally[save(db, channel, m.id, m.date.isoformat(), link, m.raw_text, cfg["scan"]["usd_rate"]) or "rental"] += 1
+        db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
+                   (datetime.now(timezone.utc).isoformat(), channel, m.id))
     db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?)", (channel, newest))
+    db.execute("INSERT OR REPLACE INTO source_health VALUES (?, ?)", (channel, datetime.now(timezone.utc).isoformat()))
     db.execute("INSERT OR IGNORE INTO tally VALUES (?, 0, 0)", (channel,))
     db.execute("UPDATE tally SET posts = posts + ?, rentals = rentals + ? WHERE channel = ?",
                (sum(tally.values()), tally["rental"], channel))
     db.commit()
     return tally
+
+
+async def refresh_channel(client, db, channel, cfg, limit=12):
+    """One bounded batch of old cached ads; refresh edited prices, hide removed ads.
+    No availability claim is made even when a Telegram message still exists.
+    """
+    since = (datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    rows = db.execute("""SELECT * FROM listings WHERE channel=? AND posted>=?
+        AND unavailable=0 AND checked_at<? ORDER BY checked_at, posted DESC LIMIT ?""", (channel, since, cutoff, limit)).fetchall()
+    if not rows:
+        return
+    entity = int(channel) if channel.lstrip("-").isdigit() else channel
+    try:
+        messages = await client.get_messages(entity, ids=[r["msg_id"] for r in rows])
+    except (ValueError, ConnectionError, errors.RPCError):
+        return
+    if len(messages) != len(rows):
+        return  # do not mark unavailable on incomplete API responses
+    checked = datetime.now(timezone.utc).isoformat()
+    with db:
+        for row, msg in zip(rows, messages):
+            body = getattr(msg, "raw_text", None)
+            if not body or parse(body, cfg["scan"]["usd_rate"]).skip:
+                db.execute("UPDATE listings SET unavailable=1, checked_at=? WHERE channel=? AND msg_id=?",
+                           (checked, channel, row["msg_id"]))
+            elif body != row["text"]:
+                db.execute("DELETE FROM listings WHERE channel=? AND msg_id=?", (channel,row["msg_id"]))
+                save(db, channel,row["msg_id"],row["posted"],row["link"],body,cfg["scan"]["usd_rate"])
+                db.execute("UPDATE listings SET sent=?, checked_at=? WHERE channel=? AND msg_id=?",
+                           (row["sent"],checked,channel,row["msg_id"]))
+            else:
+                db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
+                           (checked,channel,row["msg_id"]))
 
 
 async def read_all(client, db, cfg, quiet=False):
@@ -248,6 +303,7 @@ async def read_all(client, db, cfg, quiet=False):
                 await asyncio.sleep(e.seconds + 5)
                 tally = await read_channel(client, db, channel, cfg)     # one more try, then skip it
             total += tally
+            await refresh_channel(client, db, channel, cfg)
             if not quiet:
                 print(f"  {channel}: {tally['rental']} rentals, {sum(tally.values()) - tally['rental']} other posts")
         except errors.FloodWaitError as e:
@@ -277,7 +333,7 @@ async def still_there(client, db, found, limit):
             good.append(item)                             # could not check: better to show it
             continue
         if m is None or parse(m.raw_text or row["text"]).skip:
-            db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (row["channel"], row["msg_id"]))
+            db.execute("UPDATE listings SET sent = 1, unavailable = 1 WHERE channel = ? AND msg_id = ?", (row["channel"], row["msg_id"]))
             gone += 1
         else:
             good.append(item)
@@ -437,8 +493,12 @@ async def run(mode, cfg, db):
             await find(client, cfg, HERE / "channels_found.csv")
             return
         rate = cfg["scan"]["usd_rate"]
-        if changed(db, "parser", [PARSER_VERSION, rate]):
+        marker = json.dumps([PARSER_VERSION, rate], sort_keys=True, ensure_ascii=False)
+        stored = db.execute("SELECT value FROM settings WHERE key='parser'").fetchone()
+        if not stored or stored["value"] != marker:
             print(f"New rules or dollar rate: read {read_again(db, rate)} saved posts again")
+            # Commit the marker only after reprocessing succeeds.
+            changed(db, "parser", [PARSER_VERSION, rate])
         new_search = changed(db, "filter", cfg["filter"])
         if new_search:
             db.execute("UPDATE listings SET sent = 0")      # a flat skipped by the old search may fit the new one

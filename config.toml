@@ -35,7 +35,7 @@ days = 10
 check_every_minutes = 5     # for "watch"
 max_posts_per_channel = 1500
 send_limit = 30             # most messages sent to you in one go
-usd_rate = 12_071           # so'm for 1 dollar, update it
+usd_rate = 12_106.23       # CBU reference rate, 25 Dec 2026; update periodically
 makler_from = 3             # same number on this many different flats = makler
 
 # Public channel or group names without @. For a private one you already joined, use its numeric id in quotes.
@@ -68,3 +68,4 @@ channels = [
   "Arenda_kvartira_Toshkent_Makler",
   "arendatashkent_uz",
 ]
+

@@ -9,17 +9,17 @@ from dataclasses import dataclass, field
 
 DISTRICTS = {
     "Bektemir": r"bektemir|бектемир",
-    "Chilonzor": r"ch[ie]l[ao]n[zs][ao]r|чил[ао]нз[ао]р",
-    "Mirobod": r"mirobod|mirabad|миробод|мирабад",
+    "Chilonzor": r"ch[ie]l[ao]n[zs][ao]r|chilanzar|chilonzr|чил[ао]н[зс][ао]р",
+    "Mirobod": r"mir[ao]b[ao]d|мир[ао]б[ао]д",
     "Mirzo Ulug'bek": r"(?:mirzo|\bm)[\s\-.]*ulu[gq]'?\s?bek|м\.?\s?улугбек|мирзо[\s\-]*улу[гғ]бек|м[\s\-/]*у(?:лугбек)?\s*район",
-    "Olmazor": r"olmazor|almazar|олмазор|алмазар",
+    "Olmazor": r"[oa]lm[ao]z[ao]r|[оа]лм[ао]з[ао]р",
     "Sergeli": r"serg[ie]li|sirg'?ali|серг[еи]ли|сергелийск|сирғали",
     "Shayxontohur": r"sha[yi](?:x|h|kh)[ao]n?t[ao](?:x|h|kh)?[uoi]r|ша[йи][хҳ][ао]н?т[ао][хҳ]?[уи]р",
-    "Uchtepa": r"uch[\s\-]?tepa|учтеп",
-    "Yakkasaroy": r"yakkasar[oa]y|яккасар[ао]й",
-    "Yangihayot": r"yangi\s?hayot|янги\s?[хҳ]а[её]т",
+    "Uchtepa": r"uch[\s\-]?tep[ao]|уч[\s\-]?теп",
+    "Yakkasaroy": r"yak[k]?a[\s-]?sar[oa][yi]|яккасар[ао]й",
+    "Yangihayot": r"yangi[\s-]?(?:h|x|kh)ay[oa]t|янги[\s-]?[хҳ]а[её]т",
     "Yashnobod": r"yashn[ao]b[ao]d|яшн[ао]б[ао]д",
-    "Yunusobod": r"yunus[ao]b[ao]d|юнус[ао]б[ао]д",
+    "Yunusobod": r"yunus[ao]b[ao]d|yunusbad|юнус[ао]б[ао]д",
 }
 DISTRICTS = {k: re.compile(v) for k, v in DISTRICTS.items()}
 
@@ -35,9 +35,9 @@ OPERATORS = "20|33|50|55|61|62|65|66|67|69|70|71|73|74|75|76|77|78|79|87|88|90|9
 PHONE = re.compile(
     rf"(?<![\d])(?:\+?\s?998)?[\s\-().]*({OPERATORS})[\s\-().]*(\d{{3}})[\s\-.]*(\d{{2}})[\s\-.]*(\d{{2}})(?!\d)")
 
-ROOM = r"(?:xona|honali|hona|хона|комн|ком\b|ком\.|к\.?\s?кв|room)"
-RE_ROOMS = re.compile(rf"(?<![\d/|])([1-9])\s*(?:[-–]?\s*(?:ta|та|х|x|ти|и|я)\b)?[\s\-–.]*{ROOM}")
-RE_ROOMS_LABEL = re.compile(r"(?:xonalar\w*|xona\s?soni|хоналар\w*|комнат\w*|количество комнат)\s*[:\-–]\s*([1-9])(?!\d|\s*/)")
+ROOM = r"(?:x[oо]na|hon[ao]|хона|хoна|комн|ком\b|ком\.|к\.?\s?кв|room|bedroom|bdrm|br\b)"
+RE_ROOMS = re.compile(rf"(?<![\d/|])([1-9])\s*(?:[-–]?\s*(?:ta|та|х|x|ти|и|я))?[\s\-–.]*{ROOM}")
+RE_ROOMS_LABEL = re.compile(r"(?:xonalar\w*|xona(?:\s?soni)?|хоналар\w*|хона|комнат\w*|количество комнат|rooms?|bedrooms?)\s*[:\-–]\s*([1-9])(?!\d|\s*/)")
 RE_TRIPLE = re.compile(r"(?<![\d/|.])([1-9])\s*[/|\\]\s*(\d{1,2})\s*[/|\\]\s*(\d{1,2})(?![\d/|])")
 RE_FLOOR = re.compile(r"(?<![\d/|])(\d{1,2})\s*[/|\\]\s*(\d{1,2})(?![\d/|])")
 
@@ -46,30 +46,31 @@ RE_USD = re.compile(rf"\$\s*{NUM}|{NUM}\s*(?:\$|у\.?\s?е|y\.?\s?e\b|usd|dollar
 RE_MLN = re.compile(rf"{NUM}\s*(?:mln|млн|million|миллион|mil\b|милл?\b)")
 RE_MING = re.compile(rf"{NUM}\s*(?:ming|минг|тыс)")
 RE_SUM = re.compile(rf"{NUM}\s*(?:so'?m|sum|сум|сўм|uzs)")
+RE_RANGE = re.compile(r"(?:\$\s*\d{2,4}\s*[-–—]\s*\$?\s*\d{2,4}|\d{2,4}\s*\$?\s*[-–—]\s*\$?\s*\d{2,4}\s*(?:\$|usd|dollar|доллар))")
 RE_BIG = re.compile(r"(?<!\d)(\d{1,2}(?:[ .,]\d{3}){2}|\d{3}[ .,]\d{3}|\d{6,8})(?!\d)")
-RE_PRICE_LINE = re.compile(r"narx|нарх|цена|оплат|to'?lov|тўлов|тулов|ijara haqi|стоимост")
-RE_DEPOSIT = re.compile(r"(?:depozit|депозит|zaklad|заклад|залог|predoplat|предоплат)[^\n,;+]{0,30}")
+RE_PRICE_LINE = re.compile(r"narx|narh|нарх|цена|оплат|to'?lov|тўлов|тулов|ijara haqi|стоимост|price|rent\b|аренда\s*:")
+RE_DEPOSIT = re.compile(r"(?:depozit|deposit|депозит|zaklad|заклад|залог|predoplat|предоплат|komissiya|commission|комиссия|makler\s*(?:haqi|xizmati))\s*[:=–-]?\s*(?:\$\s*)?\d[\d., ]*(?:\$|usd|dollar|so'?m|сум|млн|mln|ming|тыс|%)?")
 
 RE_PER_PERSON = re.compile(
-    r"kishi\s?boshi|киши\s?боши|(?:1|bir)\s*(?:ta\s*)?(?:kishi|odam|qiz|bola|talaba)\w*\s*(?:uchun|ga\b(?!\s*ham)|dan)"
+    r"(?:kishi|odam)\s?boshi|(?:киши|одам)\s?боши|(?:1|bir)\s*(?:ta\s*)?(?:kishi|odam|qiz|bola|talaba)\w*\s*(?:uchun|ga\b(?!\s*ham)|dan)"
     r"|(?:kishi|odam)(?:ga|dan|siga)\b(?!\s*ham)|har\s?bir(?:iga|\s*(?:kishi|qiz|bola|odam))|одам(?:га|дан)|киши(?:га|дан)"
-    r"|с\s*человек|за\s*(?:одного\s*)?человек|на\s*человек|по\s*человек|per\s*person")
+    r"|с\s*чел|за\s*(?:одного\s*)?чел|на\s*чел|по\s*чел|per\s*person|/\s*person")
 RE_SHARED = re.compile(
     r"sherik|шерик|подселен|1\s*ta\s*xona(?:si)?\s*beriladi|bitta\s*xona(?:si)?\s*beriladi|xozayka(?:li|lik)"
-    r"|hozyayka?li|xo'?jayin\s*bilan|с\s*хозяйкой|qizlar\s*(?:bilan|bn|yoniga)|yoniga\s*(?:qiz|bola)"
+    r"|roommate|flatmate|shared\s+(?:room|flat)|койко.?мест|hozyayka?li|xo'?jayin\s*bilan|с\s*хозяйкой|qizlar\s*(?:bilan|bn|yoniga)|yoniga\s*(?:qiz|bola)"
     r"|\d\s*(?:ta|та)\s*(?:qiz|bola|yigit|киз|қиз|бола)\w*\s*(?:kerak|керак|olinadi)")
 
 RE_SKIP = {
     "wanted": re.compile(
         r"(?:kvartira|uy|xona|joy|квартира|уй)\s*(?:kerak|керак)\b(?!\s*(?:bo'?lsa|бўлса|булса))"
-        r"|izlayap|qidiryap|qidirayap|излаяп|қидир|кидиряп|\bсниму\b|ищу\s|ищем\s"),
-    "sale": re.compile(r"sotiladi|sotuvda|сотилади|прода[её]т|продам|ipoteka|ипотек"),
+        r"|izlayap|qidiryap|qidirayap|излаяп|қидир|кидиряп|\bсниму\b|ищу\s|ищем\s|looking\s+for|wanted\s+apartment"),
+    "sale": re.compile(r"sotiladi|sotuvda|сотилади|прода[её]т|продам|ipoteka|ипотек|for\s+sale"),
     "rented": re.compile(r"ijaraga\s*berildi\b|ижарага\s*берилди\b|topshirildi\b|топширилди\b|band\s*bo'?ldi|банд\s*б[ўу]лди"
-                         r"|квартира\s*сдана|уже\s*сдан|\bсдали\b"),
-    "daily": re.compile(r"kunlik|sutkalik|кунлик|суткал|посуточ|на\s*сутки|суточн"),
+                         r"|квартира\s*сдана|уже\s*сдан|\bсдали\b|already\s+rented|no\s+longer\s+available"),
+    "daily": re.compile(r"kunlik|sutkalik|кунлик|суткал|посуточ|на\s*сутки|суточн|per\s+day|daily\s+rent"),
 }
 RE_RENT = re.compile(r"ijara|ижара|arenda|аренд|сда[юёме]|сдаётся|beriladi|берилади|kvartira|квартир|xona|хона|комнат"
-                     r"|(?<!\d)[1-9]\s*[/|]\s*\d{1,2}\s*[/|]\s*\d{1,2}")
+                     r"|apartment|flat\b|for\s+rent|bedroom|(?<!\d)[1-9]\s*[/|]\s*\d{1,2}\s*[/|]\s*\d{1,2}")
 
 # "sotilmaydi", "kunlik emas", "не продается": the post says it is NOT that, so do not drop it
 RE_NOT_SKIP = re.compile(r"(?:kunlik|sutkalik|кунлик|суткалик)\w*(?:ga|га)?\s*(?:emas|берилмайди|berilmaydi|эмас)"
@@ -124,6 +125,18 @@ def normalise(text: str) -> str:
     text = re.sub("[\ufe0f\u20e3\u200b-\u200f\u2060]", "", text)  # keycap digits, invisible marks
     text = re.sub("[\u02bb\u02bc\u2018\u2019\u0060\u00b4]", "'", text)
     text = text.replace("\u00a0", " ").lower()
+    latin_to_cyr = str.maketrans({"a":"а","c":"с","e":"е","o":"о","p":"р","x":"х","y":"у","k":"к","m":"м","t":"т","b":"в","h":"н"})
+    cyr_to_latin = str.maketrans({"а":"a","с":"c","е":"e","о":"o","р":"p","х":"x","у":"y","к":"k","м":"m","т":"t","в":"b","н":"h"})
+    def mixed(match):
+        word = match[0]
+        latin = len(re.findall(r"[a-z]", word))
+        cyr = len(re.findall(r"[а-яёқғўҳ]", word))
+        if latin and cyr:
+            if latin >= cyr:
+                return word.translate(cyr_to_latin)
+            return word.translate(latin_to_cyr)
+        return word
+    text = re.sub(r"[a-zа-яёқғўҳ]+", mixed, text)
     return re.sub(r"[*_~]+", "", text)
 
 
@@ -199,11 +212,10 @@ def parse(text: str, usd_rate: float = 12_700) -> Listing:
     if triple and int(triple[2]) <= int(triple[3]):
         out.rooms, out.floor = int(triple[1]), f"{triple[2]}/{triple[3]}"
     else:
-        label = RE_ROOMS_LABEL.search(body) or RE_ROOMS.search(body)
-        if label:
-            out.rooms = int(label[1])
-        elif word := RE_WORD_ROOMS.search(body):
-            out.rooms = WORD_ROOMS[word[1]]
+        room_hits = {int(m[1]) for rx in (RE_ROOMS_LABEL, RE_ROOMS) for m in rx.finditer(body)}
+        room_hits.update(WORD_ROOMS[m[1]] for m in RE_WORD_ROOMS.finditer(body))
+        if len(room_hits) == 1:
+            out.rooms = next(iter(room_hits))
         for m in RE_FLOOR.finditer(body):
             if 1 <= int(m[1]) <= int(m[2]) and int(m[2]) > 1:
                 out.floor = f"{m[1]}/{m[2]}"
@@ -218,9 +230,13 @@ def parse(text: str, usd_rate: float = 12_700) -> Listing:
     price_body = RE_TRIPLE.sub(" ", body)
     price_body = RE_FLOOR.sub(" ", price_body)
     lines = RE_DEPOSIT.sub(" ", price_body).splitlines()  # a deposit is not the rent
-    chunks = ["\n".join(lines[i:i + 2]) for i, l in enumerate(lines) if RE_PRICE_LINE.search(l)]
+    chunks = [l for l in lines if RE_PRICE_LINE.search(l)]
     chunks.append("\n".join(lines))
+    # Ranges are ambiguous (multiple flats, negotiable range, or two prices).
+    # Do not silently interpret the upper/lower endpoint as the monthly price.
     for chunk in chunks:
+        if RE_RANGE.search(chunk):
+            break
         out.price_uzs, out.price_text = _price(chunk, usd_rate)
         if out.price_uzs:
             break
