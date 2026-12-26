@@ -33,6 +33,7 @@ candidates = [
 [scan]
 days = 10
 check_every_minutes = 5     # for "watch"
+notify_owner = false       # when BOT_TOKEN set: index only; standalone watch still sends Saved Messages
 max_posts_per_channel = 1500
 send_limit = 30             # most messages sent to you in one go
 usd_rate = 12_106.23       # CBU reference rate, 25 Dec 2026; update periodically

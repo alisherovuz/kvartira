@@ -160,49 +160,60 @@ class SearchIndex:
         self.sources = None
 
     def search(self, filters):
-        if not self.loaded or time.monotonic() - self.loaded > 30:
-            since = (datetime.now(timezone.utc) - timedelta(days=self.cfg["scan"]["days"])).isoformat()
-            with sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5) as db:
-                db.row_factory = sqlite3.Row
-                marker = db.execute("SELECT value FROM settings WHERE key='parser'").fetchone()
-                if marker and json.loads(marker[0]) != [PARSER_VERSION, self.cfg["scan"]["usd_rate"]]:
-                    raise sqlite3.OperationalError("listing index is upgrading")
-                columns = {r[1] for r in db.execute("PRAGMA table_info(listings)")}
-                available = " AND unavailable=0" if "unavailable" in columns else ""
-                self.rows = db.execute("SELECT * FROM listings WHERE posted >= ?" + available + " ORDER BY posted DESC", (since,)).fetchall()
-                if db.execute("SELECT 1 FROM sqlite_master WHERE name='source_health'").fetchone():
-                    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-                    self.sources = sum(r["channel"] in self.cfg["scan"]["channels"] for r in db.execute(
-                        "SELECT channel FROM source_health WHERE last_success>=?", (cutoff,)))
-            self.counts = flats_per_phone(self.rows)
-            self.loaded = time.monotonic()
-        selected, prior, candidates = [], [], []
-        for row in self.rows:
-            if matches(row, filters, self.cfg["scan"]["usd_rate"]) is not True:
-                continue
-            label, _ = judge(row, self.counts, self.cfg["scan"]["makler_from"])
-            if filters["hide_maklers"] and label == "makler":
-                continue
-            item = public_listing((row, label), self.cfg["scan"]["usd_rate"])
-            if not item:
-                continue
-            candidates.append((row, item))
-        # Hard filters first; then prioritize explicit locations, freshness and
-        # likely direct owners within the same day. Do not relax price or rooms.
-        candidates.sort(key=lambda pair: pair[1]["label"] == "makler")
-        candidates.sort(key=lambda pair: pair[1]["date"], reverse=True)
-        candidates.sort(key=lambda pair: pair[1]["inferred"])
-        fingerprints = set()
-        for row, item in candidates:
-            phones = set(json.loads(row["phones"]))
-            if row["fingerprint"] in fingerprints or any(
-                    phones & other_phones and same_flat(row, other) for other, other_phones in prior):
-                continue
-            selected.append(item)
-            fingerprints.add(row["fingerprint"])
-            prior.append((row, phones))
-            if len(selected) >= RESULT_LIMIT:
-                break
+        since = (datetime.now(timezone.utc) - timedelta(days=self.cfg["scan"]["days"])).isoformat()
+        rate = self.cfg["scan"]["usd_rate"]
+        with sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5) as db:
+            db.row_factory = sqlite3.Row
+            marker = db.execute("SELECT value FROM settings WHERE key='parser'").fetchone()
+            if marker and json.loads(marker[0]) != [PARSER_VERSION, rate]:
+                raise sqlite3.OperationalError("listing index is upgrading")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(listings)")}
+            available = " AND unavailable=0" if "unavailable" in columns else ""
+            if not self.loaded or time.monotonic() - self.loaded > 300:
+                # Broker estimation needs contact frequencies, not full raw post text.
+                self.counts = flats_per_phone(db.execute(
+                    "SELECT phones, fingerprint, district, rooms, floor, price_uzs FROM listings WHERE posted>=?" + available, (since,)),
+                    cap=self.cfg["scan"]["makler_from"])
+                self.loaded = time.monotonic()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='source_health'").fetchone():
+                cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+                self.sources = sum(r["channel"] in self.cfg["scan"]["channels"] for r in db.execute(
+                    "SELECT channel FROM source_health WHERE last_success>=?", (cutoff,)))
+            self.rows = bool(db.execute("SELECT 1 FROM listings WHERE posted>=?" + available + " LIMIT 1", (since,)).fetchone())
+            query = "SELECT * FROM listings WHERE posted>=?" + available + " AND price_uzs BETWEEN ? AND ? AND rooms IS NOT NULL"
+            args = [since, int(filters["price_min_usd"]*rate), int(filters["price_max_usd"]*rate)]
+            if filters["whole_flat_only"]:
+                query += " AND per_person=0 AND shared=0"
+            if filters["rooms"]:
+                query += " AND rooms IN (" + ",".join("?" for _ in filters["rooms"]) + ")"
+                args.extend(filters["rooms"])
+            if filters["districts"]:
+                query += " AND (district IS NULL OR district IN (" + ",".join("?" for _ in filters["districts"]) + "))"
+                args.extend(filters["districts"])
+            query += " ORDER BY district IS NULL, posted DESC"
+            selected, prior, fingerprints = [], [], set()
+            for row in db.execute(query, args):
+                if matches(row, filters, rate) is not True:
+                    continue
+                label, _ = judge(row, self.counts, self.cfg["scan"]["makler_from"])
+                if filters["hide_maklers"] and label == "makler":
+                    continue
+                item = public_listing((row, label), rate)
+                if not item:
+                    continue
+                phones = set(json.loads(row["phones"]))
+                if row["fingerprint"] in fingerprints or any(
+                        phones & other_phones and same_flat(row, other) for other, other_phones in prior):
+                    continue
+                selected.append(item)
+                fingerprints.add(row["fingerprint"])
+                prior.append((row, phones))
+                if len(selected) >= RESULT_LIMIT:
+                    break
+        # Reorder within the selected recent day, preference for likely direct owners.
+        selected.sort(key=lambda c: (c["label"] == "makler", c["label"] != "owner"))
+        selected.sort(key=lambda c: c["date"], reverse=True)
+        selected.sort(key=lambda c: c["inferred"])
         return selected
 
 

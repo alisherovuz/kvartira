@@ -36,7 +36,7 @@ same secrets. Do not run a second instance against the same Telegram bot/session
 hosting restart policy to recover the pair. Configure the host to restart on failure.
 There is no inbound web server. Do not add an HTTP health check for this worker.
 
-On the first start, parser version 4 reparses saved posts with expanded multilingual rules and the updated CBU reference rate (25 Dec 2026). SQLite adds availability/check timestamps and source health without removing existing participant records.
+On the first start, parser version 4 reparses the recent search window in bounded batches with expanded multilingual rules and the updated CBU reference rate (25 Dec 2026). SQLite adds availability/check timestamps and source health without removing existing participant records.
 This may briefly delay the first reader scan. Bot users see a temporary wait message
 if the database is not ready or is locked; they can search again.
 
@@ -83,14 +83,14 @@ The parser price correction is independent and can stay in place.
 - Feedback is one current vote per displayed result card. Repeated searches can show
   the same listing again; `/stats` counts card votes, not unique flats or independently
   verified accuracy. A 'gone' vote hides that link from the reporting user on future searches, not a global deletion.
-- The existing reader still collects data and sends private Saved Messages as before.
+- With BOT_TOKEN configured, the hosted watch worker indexes sources without sending private Saved Messages by default. Set scan.notify_owner=true to restore personal notifications. Standalone watch without BOT_TOKEN retains its old behavior.
   No AI API or additional listing website is introduced by this change.
 - Preferences and Telegram ID expire 30 days after last use; result snapshots and
   votes expire 30 days after creation. Hourly cleanup runs during polling. `/delete`
   removes the participant records immediately. Raw incoming user text is not stored.
   Listing storage and host backups have separate, pre-existing retention behavior.
 - Only one polling bot process is supported. This is a small research pilot, not
-  a benchmarked high-traffic system. Search caches the recent listing window for 30 seconds. The reader rotates bounded rechecks of recent cached ads; cached results can still be out of date. Telegram rate-limit errors are retried.
+  a benchmarked high-traffic system. Search queries filtered rows from SQLite, caching compact broker counts for five minutes. The reader rotates bounded rechecks of recent cached ads; cached results can still be out of date. Telegram rate-limit errors are retried.
 - Delivery is at least once around crashes/network timeouts: a reply can repeat if
   sending succeeds but the response/offset commit is lost. Offsets persist on disk.
 

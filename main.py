@@ -70,16 +70,34 @@ def changed(db, key, value):
     return not old or old["value"] != value
 
 
-def read_again(db, usd_rate):
-    """Applies new parser rules or a new dollar rate to the posts that are already saved."""
-    rows = db.execute("SELECT * FROM listings").fetchall()
-    for r in rows:
-        db.execute("DELETE FROM listings WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
-        if save(db, r["channel"], r["msg_id"], r["posted"], r["link"], r["text"], usd_rate) is None:
-            db.execute("UPDATE listings SET sent=?, unavailable=?, checked_at=? WHERE channel=? AND msg_id=?",
-                       (r["sent"], r["unavailable"], r["checked_at"], r["channel"], r["msg_id"]))
-    db.commit()
-    return len(rows)
+def read_again(db, usd_rate, days=None):
+    """Reparse in bounded batches; preserve raw data and restart safely.
+    Hosted search only needs its recent search window on startup.
+    """
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat() if days else ""
+    last, count = 0, 0
+    while True:
+        rows = db.execute("SELECT rowid AS rid, * FROM listings WHERE rowid>? AND posted>=? ORDER BY rowid LIMIT 250",
+                          (last, since)).fetchall()
+        if not rows:
+            break
+        with db:
+            for r in rows:
+                item = parse(r["text"], usd_rate)
+                if item.skip:
+                    db.execute("UPDATE listings SET unavailable=1 WHERE rowid=?", (r["rid"],))
+                    continue
+                words = "".join(ch for ch in normalise(r["text"]) if ch.isalnum())
+                db.execute("""UPDATE listings SET fingerprint=?, district=?, rooms=?, floor=?, price_uzs=?, price_text=?,
+                           per_person=?, shared=?, phones=?, audience=?, fee_mentioned=?, claims_owner=? WHERE rowid=?""",
+                           (hashlib.sha1(words.encode()).hexdigest(),item.district,item.rooms,item.floor,item.price_uzs,item.price_text,
+                            item.per_person,item.shared,json.dumps(item.phones),json.dumps(item.audience),
+                            item.fee_mentioned,item.claims_owner,r["rid"]))
+            last = rows[-1]["rid"]
+            count += len(rows)
+        if count % 5000 == 0:
+            print(f"Reparsed {count} recent listings", flush=True)
+    return count
 
 
 def save(db, channel, msg_id, posted, link, text, usd_rate):
@@ -111,11 +129,13 @@ def same_flat(a, b):
     return bool(a["floor"] and b["floor"] and near_price)
 
 
-def flats_per_phone(rows):
+def flats_per_phone(rows, cap=None):
     """How many different flats each phone number has advertised, over all channels."""
     groups = defaultdict(list)
     for r in rows:
         for phone in json.loads(r["phones"]):
+            if cap is not None and len(groups[phone]) >= cap:
+                continue
             if not any(same_flat(r, other) for other in groups[phone]):
                 groups[phone].append(r)
     return {phone: len(flats) for phone, flats in groups.items()}
@@ -496,9 +516,15 @@ async def run(mode, cfg, db):
         marker = json.dumps([PARSER_VERSION, rate], sort_keys=True, ensure_ascii=False)
         stored = db.execute("SELECT value FROM settings WHERE key='parser'").fetchone()
         if not stored or stored["value"] != marker:
-            print(f"New rules or dollar rate: read {read_again(db, rate)} saved posts again")
+            print(f"New rules or dollar rate: read {read_again(db, rate, cfg['scan']['days'] if os.getenv('BOT_TOKEN') else None)} saved posts again")
             # Commit the marker only after reprocessing succeeds.
             changed(db, "parser", [PARSER_VERSION, rate])
+        if mode == "watch" and os.getenv("BOT_TOKEN") and not cfg["scan"].get("notify_owner", False):
+            print("Kalit index-only reader; no personal Saved Messages", flush=True)
+            while True:
+                await read_all(client, db, cfg, quiet=True)
+                print("Source scan completed", flush=True)
+                await asyncio.sleep(cfg["scan"]["check_every_minutes"] * 60)
         new_search = changed(db, "filter", cfg["filter"])
         if new_search:
             db.execute("UPDATE listings SET sent = 0")      # a flat skipped by the old search may fit the new one
