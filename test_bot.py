@@ -297,6 +297,8 @@ class BotTests(unittest.TestCase):
 
     def test_custom_negative_budget_rejected(self):
         self.consent()
+        self.send(action="d:6")
+        self.send(action="r:2")
         self.send(action="custom")
         self.send(text="-300 500")
         self.assertIn("300–500", self.messages()[-1]["text"])
@@ -308,7 +310,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("Necha xona", self.messages()[-1]["text"])
         keyboard = self.messages()[-1]["reply_markup"]["inline_keyboard"]
         self.assertEqual([b["text"] for b in keyboard[0]], ["1","2","3","4+"])
-        self.assertEqual(sum(len(r) for r in keyboard),6)
+        self.assertEqual(sum(len(r) for r in keyboard),5)
         self.send(action="r:2")
         self.assertIn("Oylik budjet", self.messages()[-1]["text"])
         keyboard = self.messages()[-1]["reply_markup"]["inline_keyboard"]
@@ -333,14 +335,40 @@ class BotTests(unittest.TestCase):
         self.assertEqual(filters["districts"],["Shayxontohur"])
         self.assertEqual(filters["rooms"],[2])
 
+    def test_a_search_always_has_a_district_and_rooms(self):
+        def last():
+            message = self.messages()[-1]
+            return message["text"], [b.get("callback_data") for row in message["reply_markup"]["inline_keyboard"] for b in row]
+        self.consent()
+        self.assertNotIn("d:all", last()[1])
+        self.send(action="district_multi")
+        self.assertNotIn("rooms", last()[1])            # nothing ticked yet, so no Continue
+        self.send(action="rooms")
+        self.assertIn("d:0", last()[1])                 # an old Continue button does not get past it either
+        self.send(action="d:all")                       # old keyboard
+        self.send(action="d:6")
+        self.assertNotIn("r:all", last()[1])
+        self.send(action="r:all")                       # old keyboard
+        self.send(text="/budget 300 500")
+        self.assertIn("Necha xona", last()[0])
+        # A search saved before this rule existed
+        saved = json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
+        saved.update(districts=[], rooms=[])
+        with self.app.db:
+            self.app.db.execute("UPDATE users SET filters=?", (json.dumps(saved),))
+        self.app.set_step(1, "confirm")
+        self.send(action="go")
+        self.assertIn("Qaysi tumandan", last()[0])
+        self.assertEqual(self.app.analytics.totals()["attempts"], 0)
+
     def test_4_plus_and_high_budget(self):
         self.consent()
-        self.send(action="d:all")
+        self.send(action="d:0")
         self.send(action="r:4plus")
         self.send(action="b:800:100000")
         f=json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
         self.assertEqual(f["rooms"],list(range(4,10)))
-        self.assertEqual(f["districts"],[])
+        self.assertEqual(f["districts"],["Bektemir"])
         self.assertIn("4+",self.messages()[-1]["text"])
         self.assertIn("$800+",self.messages()[-1]["text"])
 

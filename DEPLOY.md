@@ -152,7 +152,7 @@ with this release. No raw message text, usernames, contact numbers or external l
 are added to the analytics tables. The dashboard does not estimate link clicks.
 
 Public search is streamlined: select a district (optional multi-district choice),
-tap one of four room choices or any, choose a budget range or type your own,
+tap one of four room choices, choose a budget range or type your own,
 and confirm. Technical monitoring and advanced details are not on the result card.
 
 ## Optional Anthropic diagnostic

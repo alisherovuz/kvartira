@@ -81,7 +81,7 @@ FLOW = {
         "searching":"🔎 Mos kvartiralarni izlayapmiz…", "result":"Variant", "prev":"← Oldingi", "next":"Keyingi →",
         "verify":"Mavjudligini asl e’londan tekshiring.",
         "coverage":"So‘nggi 30 daqiqada o‘qilgan manbalar: {n}/{total}",
-        "anywhere":"Butun Toshkent", "anyrooms":"Farqi yo‘q", "upto":"$300 gacha",
+        "upto":"$300 gacha",
         "high":"$800 dan yuqori", "new_search":"🔎 Yangi qidiruv", "report":"Band",
         "language":"Til", "no_results":"Bu filtrlarga mos kvartira yo‘q. Budjet yoki tumanni o‘zgartirib ko‘ring.",
         "retry":"Qayta urinish", "no_more":"Boshqa variant qolmadi.",
@@ -99,7 +99,7 @@ FLOW = {
         "searching":"🔎 Ищем подходящие квартиры…", "result":"Вариант", "prev":"← Назад", "next":"Далее →",
         "verify":"Проверьте актуальность в исходном объявлении.",
         "coverage":"Источников обновлено за 30 мин: {n}/{total}",
-        "anywhere":"Весь Ташкент", "anyrooms":"Неважно", "upto":"До $300",
+        "upto":"До $300",
         "high":"От $800", "new_search":"🔎 Новый поиск", "report":"Сдано",
         "language":"Язык", "no_results":"По этим фильтрам квартир нет. Попробуйте изменить бюджет или район.",
         "retry":"Повторить", "no_more":"Других вариантов нет.",
@@ -348,22 +348,22 @@ class Bot:
             choices = [button(("✓ " if multi and name in selected else "") + labels[i], f"d:{i}") for i, name in enumerate(DISTRICTS)]
             keyboard = [choices[i:i+2] for i in range(0, len(choices), 2)]
             if multi:
-                keyboard += [[button(w["anywhere"], "d:all")], [back, button(w["continue"], "rooms")]]
+                keyboard.append([back] + ([button(w["continue"], "rooms")] if selected else []))
             else:
-                keyboard += [[button(w["anywhere"], "d:all")], [button(w["multi"], "district_multi"), back]]
+                keyboard.append([button(w["multi"], "district_multi"), back])
             self.render(uid, w["multi_prompt"] if multi else w["district"], keyboard, mid)
         elif step == "rooms":
             self.render(uid, w["rooms"], [[button("1", "r:1"), button("2", "r:2"), button("3", "r:3"), button("4+", "r:4plus")],
-                        [button(w["anyrooms"], "r:all")], [back]], mid)
+                        [back]], mid)
         elif step in ("budget", "custom"):
             self.render(uid, w["budget"], [[button(w["upto"], "b:0:300"), button("$300–500", "b:300:500")],
                         [button("$500–800", "b:500:800"), button(w["high"], "b:800:100000")], [back]], mid)
         elif step == "confirm":
             districts = [DISTRICT_LABELS[lang][list(DISTRICTS).index(d)] for d in filters["districts"] if d in DISTRICTS]
             rooms = sorted(filters["rooms"])
-            room_text = "4+" if rooms == list(range(4,10)) else (", ".join(map(str,rooms)) or w["anyrooms"])
+            room_text = "4+" if rooms == list(range(4,10)) else ", ".join(map(str,rooms))
             budget = self.budget_text(lang, filters)
-            summary = (w["confirm"] + "\n\n📍 " + (", ".join(districts) or w["anywhere"]) +
+            summary = (w["confirm"] + "\n\n📍 " + ", ".join(districts) +
                        "\n🏠 " + room_text + " " + t["room_word"] + "\n💵 " + budget)
             self.render(uid, summary, [[button(w["go"], "go")], [button(w["edit"], "district")]], mid)
 
@@ -559,10 +559,7 @@ class Bot:
             if step not in ("district","district_multi"):
                 return
             v=action[2:]
-            if v=="all":
-                filters["districts"]=[]
-                step="rooms"
-            elif v.isdigit() and int(v)<len(DISTRICTS):
+            if v.isdigit() and int(v)<len(DISTRICTS):
                 name=list(DISTRICTS)[int(v)]
                 if step == "district_multi":
                     if name in filters["districts"]:
@@ -577,8 +574,7 @@ class Bot:
             if step != "rooms":
                 return
             v=action[2:]
-            if v=="all": filters["rooms"]=[]
-            elif v=="4plus": filters["rooms"]=list(range(4,10))
+            if v=="4plus": filters["rooms"]=list(range(4,10))
             elif v in "123456789" and len(v)==1:
                 filters["rooms"]=[int(v)]
             else: return
@@ -594,7 +590,7 @@ class Bot:
         elif action=="maklers":  # legacy saved keyboard, no longer shown
             filters["hide_maklers"]=not filters["hide_maklers"]
             step="confirm"
-        elif action=="go" and step=="confirm":
+        elif action=="go" and step=="confirm" and filters["districts"] and filters["rooms"]:
             progress = self.render(uid,w["searching"],message_id=mid)
             if not mid and isinstance(progress, dict):
                 mid = progress.get("message_id")
@@ -646,12 +642,19 @@ class Bot:
                         self.page(uid,lang,card["batch"],next_pos,mid)
                     else: self.render(uid,w["no_more"],[[button(w["new_search"],"new")]],mid)
             return
+        elif action=="go" and step=="confirm":   # an old saved search without a district or rooms: asked below
+            pass
         elif action=="search": # old keyboards require confirmation too
             step="confirm"
         elif not action:
             step="home"
         else:
             return
+        # A search always has a district and a number of rooms. Ask for whichever is still missing.
+        if step in ("rooms","budget","custom","confirm") and not filters["districts"]:
+            step = "district"
+        elif step in ("budget","custom","confirm") and not filters["rooms"]:
+            step = "rooms"
         with self.db:
             self.db.execute("UPDATE users SET filters=? WHERE id=?",(json.dumps(filters),uid))
         self.show_step(uid,lang,filters,step,mid)
