@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from analytics import Analytics
 from claude_api import ClaudeAudit, format_audit
 from core import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
+from live import LiveChecks
 from parser import DISTRICTS, landmark, normalise
 
 HERE = Path(__file__).parent
@@ -182,7 +183,7 @@ def public_listing(item, rate):
     areas = {int(m) for m in re.findall(r"(?<!\d)([1-9]\d{1,2})\s*(?:m²|m2|м²|м2|кв\.?\s*м|kv\.?\s*m|kvadrat)", normalise(row["text"])) if 10 <= int(m) <= 500}
     # A single unambiguous area only; no dimensions or raw description copied.
     area = next(iter(areas)) if len(areas) == 1 else None
-    return dict(link=link, district=district, inferred=not bool(row["district"]), area=area,
+    return dict(link=link, src=[row["channel"], row["msg_id"]], district=district, inferred=not bool(row["district"]), area=area,
                 rooms=int(row["rooms"]), floor=floor if re.fullmatch(r"\d{1,2}/\d{1,2}", floor) else "",
                 usd=round(float(row["price_uzs"]) / rate), label=label, date=row["posted"][:10])
 
@@ -276,6 +277,7 @@ class Bot:
         ''')
         self.analytics = Analytics(self.db)
         self.claude_audit = ClaudeAudit()
+        self.live = None                                # main() sets it: asks Telegram if a post still exists
         self.notify = lambda text: None                 # main() connects it to the admins
         self.last_cleanup = 0
         self.recent = {}
@@ -389,10 +391,34 @@ class Bot:
             return f"До ${hi}" if lang == "ru" else f"${hi} gacha"
         return f"${lo}–{hi}"
 
+    def still_there(self, items, wait):
+        """Without the posts that were deleted or rented. An unanswered question counts as still there."""
+        if not self.live or not items:
+            return items
+        gone = self.live.gone([tuple(i["src"]) for i in items if "src" in i], wait)
+        return [i for i in items if tuple(i.get("src", ())) not in gone]
+
+    def drop_deleted(self, uid, batch, position):
+        """Before a card is shown: if its post is gone, take it out so the next one moves into its place."""
+        while True:
+            row = self.db.execute("SELECT id, data FROM cards WHERE user_id=? AND batch=? AND position=?",
+                                  (uid, batch, position)).fetchone()
+            if not row or self.still_there([json.loads(row["data"])], 2):
+                return
+            with self.db:
+                self.db.execute("DELETE FROM cards WHERE id=?", (row["id"],))
+                self.db.execute("UPDATE cards SET position=position-1 WHERE user_id=? AND batch=? AND position>?",
+                                (uid, batch, position))
+
     def page(self, uid, lang, batch, position, mid=None):
+        self.drop_deleted(uid, batch, position)
         t, w = TEXT[lang], FLOW[lang]
         active = self.db.execute("SELECT batch FROM active_batch WHERE user_id=?", (uid,)).fetchone()
         row = self.db.execute("SELECT * FROM cards WHERE user_id=? AND batch=? AND position=?", (uid,batch,position)).fetchone()
+        if active and active[0] == batch and not row and position:      # the last ones were deleted
+            self.render(uid, w["no_more"], [[button(w["prev"], f"page:{batch}:{position-1}")],
+                                            [button(w["new_search"], "new")]], mid)
+            return
         if not active or active[0] != batch or not row:
             self.render(uid, t["expired"], [[button(w["find"], "new")]], mid)
             return
@@ -622,6 +648,7 @@ class Bot:
                 hidden = {json.loads(r[0])["link"] for r in self.db.execute(
                     "SELECT data FROM cards WHERE user_id=? AND vote='gone'",(uid,))}
                 found = [item for item in found if item["link"] not in hidden]
+                found = self.still_there(found, 6)
             except sqlite3.Error:
                 with self.db:
                     self.analytics.search(uid,event_id,"error",0,round((time.monotonic()-started)*1000),filters)
@@ -851,6 +878,7 @@ def main():
         allowed, admins = ids(os.getenv("BOT_ALLOWED_USER_IDS", "")), ids(os.getenv("BOT_ADMIN_IDS", ""))
         app = Bot(api, data / "bot.db", index, cfg, allowed, admins)
 
+        app.live = LiveChecks(data / "live.db")
         notifier = Notifier(api, admins)
         LOG.info("New users and searches are reported to %s admin(s)", len(admins))
 
@@ -858,6 +886,7 @@ def main():
             worker = Bot(api, data / "bot.db", index, cfg, allowed, admins)
             worker.claude_audit = app.claude_audit
             worker.notify = notifier.send
+            worker.live = app.live
             return worker
 
         pool = Pool(make)

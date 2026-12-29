@@ -124,6 +124,7 @@ class FakeClient:
             yield m
 
     async def get_messages(self, name, ids):
+        name = getattr(name, "username", name)
         if isinstance(ids, list):
             return [next((m for m in self.posts[name] if m.id == n), None) for n in ids]
         return next((m for m in self.posts[name] if m.id == ids), None)

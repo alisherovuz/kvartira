@@ -392,6 +392,76 @@ class BotTests(unittest.TestCase):
         self.assertEqual(sent, [(9, "a"), (9, "b")])
         self.assertFalse(notifier.thread.is_alive())
 
+    def live_reader(self, deleted):
+        """The real reader code against a fake Telegram."""
+        import asyncio
+        from types import SimpleNamespace
+        self.app.live = bot.LiveChecks(self.path / "live.db")
+        calls, loop = [], asyncio.new_event_loop()
+
+        class Client:
+            async def get_entity(self, channel):
+                return channel
+
+            async def get_messages(self, entity, ids):
+                calls.append(list(ids))
+                return [None if i in deleted else SimpleNamespace(raw_text="Shayxontohur kvartira ijaraga 2 xona 350$") for i in ids]
+
+        def run():
+            db = main.open_db(self.path / "listings.db")
+            try:
+                loop.run_until_complete(main.answer_checks(Client(), db, self.app.live))
+            except RuntimeError:
+                pass
+            db.close()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (loop.call_soon_threadsafe(loop.stop), thread.join(3)))
+        for _ in range(100):
+            with bot.sqlite3.connect(self.path / "live.db") as db:
+                if db.execute("SELECT 1 FROM reader").fetchone():
+                    return calls
+            threading.Event().wait(0.05)
+        self.fail("reader did not start")
+
+    def test_deleted_posts_are_not_shown(self):
+        deleted = {5, 2}
+        calls = self.live_reader(deleted)
+        self.consent()
+        self.search()
+        self.assertIn("1/3", self.messages()[-1]["text"])
+        links = {json.loads(r[0])["link"][-2:] for r in self.app.db.execute("SELECT data FROM cards")}
+        self.assertEqual(links, {"/1", "/3", "/4"})
+        self.assertEqual(len(calls), 1)                  # one request for the whole result, not one per card
+        # Deleted after the search: found out when the person turns the page, and the next flat moves up.
+        batch, second = self.app.db.execute("SELECT batch, data FROM cards WHERE position=1").fetchone()
+        deleted.add(json.loads(second)["src"][1])
+        with bot.sqlite3.connect(self.path / "live.db") as db:
+            db.execute("UPDATE checks SET done=1")       # the first answer is old by now
+        self.send(action=f"page:{batch}:1")
+        self.assertIn("2/2", self.messages()[-1]["text"])
+        shown = self.messages()[-1]["reply_markup"]["inline_keyboard"][0][0]["url"]
+        self.assertNotEqual(shown, json.loads(second)["link"])
+
+    def test_failed_check_shows_the_post_and_is_not_repeated(self):
+        class Broken(set):
+            def __contains__(self, item):
+                raise ValueError
+        calls = self.live_reader(Broken())
+        self.consent()
+        self.search()
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        threading.Event().wait(1)
+        self.assertLessEqual(len(calls), 2)              # the search and the first card, then quiet
+
+    def test_search_does_not_wait_for_a_stopped_reader(self):
+        self.app.live = bot.LiveChecks(self.path / "live.db")
+        self.consent()
+        started = time.monotonic()
+        self.search()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertIn("1/5", self.messages()[-1]["text"])
+
     def test_4_plus_and_high_budget(self):
         self.consent()
         self.send(action="d:0")

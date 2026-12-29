@@ -2,6 +2,7 @@
 !requirements.txt
 !main.py
 !core.py
+!live.py
 !parser.py
 !finder.py
 !server_login.py

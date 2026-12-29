@@ -31,6 +31,7 @@ from telethon.sessions import StringSession
 
 from core import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from finder import find
+from live import LiveChecks
 from parser import contact, landmark, normalise, parse
 from server_login import server_client
 
@@ -227,7 +228,7 @@ async def read_channel(client, db, channel, cfg):
     return tally
 
 
-async def refresh_channel(client, db, channel, cfg, limit=12):
+async def refresh_channel(client, db, channel, cfg, limit=200):
     """One bounded batch of old cached ads; refresh edited prices, hide removed ads.
     No availability claim is made even when a Telegram message still exists.
     """
@@ -237,8 +238,8 @@ async def refresh_channel(client, db, channel, cfg, limit=12):
         AND unavailable=0 AND checked_at<? ORDER BY checked_at, posted DESC LIMIT ?""", (channel, since, cutoff, limit)).fetchall()
     if not rows:
         return
-    entity = int(channel) if channel.lstrip("-").isdigit() else channel
     try:
+        entity = await channel_entity(client, channel)
         messages = await client.get_messages(entity, ids=[r["msg_id"] for r in rows])
     except (ValueError, ConnectionError, errors.RPCError):
         return
@@ -248,17 +249,56 @@ async def refresh_channel(client, db, channel, cfg, limit=12):
     with db:
         for row, msg in zip(rows, messages):
             body = getattr(msg, "raw_text", None)
-            if not body or parse(body, cfg["scan"]["usd_rate"]).skip:
+            if body == row["text"]:
+                db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
+                           (checked,channel,row["msg_id"]))
+            elif not body or parse(body, cfg["scan"]["usd_rate"]).skip:
                 db.execute("UPDATE listings SET unavailable=1, checked_at=? WHERE channel=? AND msg_id=?",
                            (checked, channel, row["msg_id"]))
-            elif body != row["text"]:
+            else:
                 db.execute("DELETE FROM listings WHERE channel=? AND msg_id=?", (channel,row["msg_id"]))
                 save(db, channel,row["msg_id"],row["posted"],row["link"],body,cfg["scan"]["usd_rate"])
                 db.execute("UPDATE listings SET sent=?, checked_at=? WHERE channel=? AND msg_id=?",
                            (row["sent"],checked,channel,row["msg_id"]))
-            else:
-                db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
-                           (checked,channel,row["msg_id"]))
+
+
+async def check_posts(client, db, live, channel, ids):
+    """Answers the bot: which of these posts were deleted, or edited to say the flat is taken."""
+    try:
+        entity = await channel_entity(client, channel)
+        messages = await asyncio.wait_for(client.get_messages(entity, ids=ids), 8)
+    except (ValueError, OSError, errors.RPCError):
+        messages = []
+    if len(messages) != len(ids):
+        live.give_up(channel, ids)      # the bot then shows the post rather than hiding a good one
+        return
+    results = {}
+    for msg_id, message in zip(ids, messages):
+        body = getattr(message, "raw_text", None)
+        results[msg_id] = not body or bool(parse(body).skip)
+    live.answer(channel, results)
+    inside = db.in_transaction     # the scan may be in the middle of a write on this connection
+    db.executemany("UPDATE listings SET unavailable=1 WHERE channel=? AND msg_id=?",
+                   [(channel, i) for i, gone in results.items() if gone])
+    if not inside:
+        db.commit()
+
+
+async def answer_checks(client, db, live):
+    """Runs next to the scan, so a person never waits for the scan to finish."""
+    beat = 0
+    while True:
+        try:
+            if time.monotonic() - beat > 5:
+                live.heartbeat()
+                beat = time.monotonic()
+            questions = live.pending()
+            if questions:
+                await asyncio.gather(*(check_posts(client, db, live, c, ids) for c, ids in questions.items()))
+        except Exception as e:
+            print(f"  live check failed ({type(e).__name__})", flush=True)
+            await asyncio.sleep(2)
+        await asyncio.sleep(0.3)
 
 
 def undo(db):
@@ -480,6 +520,7 @@ async def run(mode, cfg, db):
             changed(db, "parser", [PARSER_VERSION, rate])
         if mode == "watch" and os.getenv("BOT_TOKEN") and not cfg["scan"].get("notify_owner", False):
             print("Kalit index-only reader; no personal Saved Messages", flush=True)
+            checks = asyncio.create_task(answer_checks(client, db, LiveChecks(DATA / "live.db")))  # noqa: F841 keeps it alive
             while True:
                 started = time.monotonic()
                 await read_all(client, db, cfg, quiet=True)

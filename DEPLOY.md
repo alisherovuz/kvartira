@@ -155,6 +155,13 @@ Public search is streamlined: select a district (optional multi-district choice)
 tap one of four room choices, choose a budget range or type your own,
 and confirm. Technical monitoring and advanced details are not on the result card.
 
+### Deleted posts
+
+At search time the bot asks the reader (through `/data/live.db`) whether every result still
+exists on Telegram and hides deleted or rented ones; it waits at most 6 s and never waits when
+the reader is down. A card is checked again when opened if the answer is over 10 minutes old.
+Each scan also rechecks up to 200 saved posts per channel.
+
 ### Notifications
 
 Every ID in `BOT_ADMIN_IDS` gets a private message for each new user and each search:
