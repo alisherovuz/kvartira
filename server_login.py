@@ -38,7 +38,8 @@ def private_write(path, text):
 
 def new_client(session):
     return TelegramClient(StringSession(session), int(os.environ["API_ID"]), os.environ["API_HASH"].strip(),
-                          device_model="Kvartira server", flood_sleep_threshold=120)
+                          device_model="Kvartira server", flood_sleep_threshold=120,
+                          receive_updates=False)      # we ask for posts ourselves; do not stream the whole account here
 
 
 async def server_client(data, make=new_client):

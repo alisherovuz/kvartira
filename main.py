@@ -18,6 +18,7 @@ import re
 import sqlite3
 import statistics
 import sys
+import time
 import tomllib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -28,27 +29,37 @@ from dotenv import load_dotenv
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 
+from core import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from finder import find
+from live import LiveChecks
 from parser import contact, landmark, normalise, parse
 from server_login import server_client
 
 HERE = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR") or HERE)               # on a server: the disk, so nothing is lost on restart
 DB_FILE = DATA / "listings.db"
-PARSER_VERSION = 2             # raise it when parser.py changes: saved posts are then read again
 FIELDS = ["channel", "msg_id", "posted", "link", "text", "fingerprint", "district", "rooms", "floor",
           "price_uzs", "price_text", "per_person", "shared", "phones", "audience", "fee_mentioned", "claims_owner"]
 
 
 # ---------- storage ----------
 def open_db(path=DB_FILE):
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=15)
+    db.execute("PRAGMA journal_mode=WAL")
     db.row_factory = sqlite3.Row
     db.execute(f"CREATE TABLE IF NOT EXISTS listings ({', '.join(FIELDS)}, sent INTEGER DEFAULT 0,"
                " PRIMARY KEY (channel, msg_id))")
     db.execute("CREATE TABLE IF NOT EXISTS settings (key PRIMARY KEY, value)")
     db.execute("CREATE TABLE IF NOT EXISTS tally (channel PRIMARY KEY, posts INTEGER, rentals INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS progress (channel PRIMARY KEY, last_id INTEGER)")
+    columns = {r[1] for r in db.execute("PRAGMA table_info(listings)")}
+    if "unavailable" not in columns:
+        db.execute("ALTER TABLE listings ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0")
+    if "checked_at" not in columns:
+        db.execute("ALTER TABLE listings ADD COLUMN checked_at TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS listings_posted ON listings(posted)")
+    db.execute("CREATE TABLE IF NOT EXISTS source_health (channel PRIMARY KEY, last_success TEXT)")
+    db.commit()
     return db
 
 
@@ -61,15 +72,34 @@ def changed(db, key, value):
     return not old or old["value"] != value
 
 
-def read_again(db, usd_rate):
-    """Applies new parser rules or a new dollar rate to the posts that are already saved."""
-    rows = db.execute("SELECT * FROM listings").fetchall()
-    for r in rows:
-        db.execute("DELETE FROM listings WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
-        if save(db, r["channel"], r["msg_id"], r["posted"], r["link"], r["text"], usd_rate) is None and r["sent"]:
-            db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (r["channel"], r["msg_id"]))
-    db.commit()
-    return len(rows)
+def read_again(db, usd_rate, days=None):
+    """Reparse in bounded batches; preserve raw data and restart safely.
+    Hosted search only needs its recent search window on startup.
+    """
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat() if days else ""
+    last, count = 0, 0
+    while True:
+        rows = db.execute("SELECT rowid AS rid, * FROM listings WHERE rowid>? AND posted>=? ORDER BY rowid LIMIT 250",
+                          (last, since)).fetchall()
+        if not rows:
+            break
+        with db:
+            for r in rows:
+                item = parse(r["text"], usd_rate)
+                if item.skip:
+                    db.execute("UPDATE listings SET unavailable=1 WHERE rowid=?", (r["rid"],))
+                    continue
+                words = "".join(ch for ch in normalise(r["text"]) if ch.isalnum())
+                db.execute("""UPDATE listings SET fingerprint=?, district=?, rooms=?, floor=?, price_uzs=?, price_text=?,
+                           per_person=?, shared=?, phones=?, audience=?, fee_mentioned=?, claims_owner=? WHERE rowid=?""",
+                           (hashlib.sha1(words.encode()).hexdigest(),item.district,item.rooms,item.floor,item.price_uzs,item.price_text,
+                            item.per_person,item.shared,json.dumps(item.phones),json.dumps(item.audience),
+                            item.fee_mentioned,item.claims_owner,r["rid"]))
+            last = rows[-1]["rid"]
+            count += len(rows)
+        if count % 5000 == 0:
+            print(f"Reparsed {count} recent listings", flush=True)
+    return count
 
 
 def save(db, channel, msg_id, posted, link, text, usd_rate):
@@ -83,67 +113,6 @@ def save(db, channel, msg_id, posted, link, text, usd_rate):
                 p.floor, p.price_uzs, p.price_text, p.per_person, p.shared, json.dumps(p.phones),
                 json.dumps(p.audience), p.fee_mentioned, p.claims_owner))
     return None
-
-
-# ---------- same flat? makler? ----------
-def same_flat(a, b):
-    if a["fingerprint"] == b["fingerprint"]:
-        return True
-    for key in ("district", "rooms", "floor"):
-        if a[key] and b[key] and a[key] != b[key]:
-            return False
-    if a["floor"] and b["floor"]:
-        return True
-    if a["price_uzs"] and b["price_uzs"]:
-        return abs(a["price_uzs"] - b["price_uzs"]) <= 0.15 * max(a["price_uzs"], b["price_uzs"])
-    return True
-
-
-def flats_per_phone(rows):
-    """How many different flats each phone number has advertised, over all channels."""
-    groups = defaultdict(list)
-    for r in rows:
-        for phone in json.loads(r["phones"]):
-            if not any(same_flat(r, other) for other in groups[phone]):
-                groups[phone].append(r)
-    return {phone: len(flats) for phone, flats in groups.items()}
-
-
-def judge(row, counts, makler_from=3):
-    """Returns (label, reason). The word 'maklersiz' alone never makes a post 'owner'."""
-    phones = json.loads(row["phones"])
-    most = max((counts.get(p, 1) for p in phones), default=0)
-    if row["fee_mentioned"]:
-        return "makler", "post mentions a fee"
-    if most >= makler_from:
-        return "makler", f"same number on {most} different flats"
-    if not phones:
-        return "unclear", "no phone number in the post"
-    if most == 1 and row["claims_owner"]:
-        return "owner", "number seen on 1 flat, post says owner/no makler"
-    return "unclear", f"number seen on {most} flat{'s' if most > 1 else ''}"
-
-
-# ---------- filter ----------
-def matches(row, f, usd_rate):
-    """True = fits, None = something important is missing, False = does not fit."""
-    if f["whole_flat_only"] and (row["per_person"] or row["shared"]):
-        return False
-    district = row["district"] or landmark(row["text"])
-    if f["districts"] and district and district not in f["districts"]:
-        return False
-    if f["districts"] and not district and f["skip_unknown_district"]:
-        return False
-    if f["rooms"] and row["rooms"] and row["rooms"] not in f["rooms"]:
-        return False
-    if row["price_uzs"] and not (
-            f["price_min_usd"] * usd_rate * 0.995 <= row["price_uzs"] <= f["price_max_usd"] * usd_rate * 1.005):
-        return False
-    audience = json.loads(row["audience"])
-    if f["for_whom"] and audience and f["for_whom"] not in audience:
-        return False
-    missing = (f["districts"] and not district) or (f["rooms"] and not row["rooms"]) or not row["price_uzs"]
-    return None if missing else True
 
 
 def results(db, cfg, only_new=False):
@@ -214,27 +183,128 @@ def card(row, fit, label, why, usd_rate, everything=()):
 
 
 # ---------- Telegram ----------
+ENTITY_HOURS = 6
+
+
+async def channel_entity(client, channel):
+    """Looking a username up is one of the calls Telegram limits hardest, so do it every few hours, not every scan."""
+    cache = client.__dict__.setdefault("kvartira_entities", {})
+    entity, stamp = cache.get(channel, (None, 0))
+    if entity is None or time.monotonic() - stamp > ENTITY_HOURS * 3600:
+        entity = await client.get_entity(int(channel) if channel.lstrip("-").isdigit() else channel)
+        cache[channel] = (entity, time.monotonic())
+    return entity
+
+
 async def read_channel(client, db, channel, cfg):
     row = db.execute("SELECT last_id FROM progress WHERE channel = ?", (channel,)).fetchone()
     last_id = row["last_id"] if row else 0
     since = datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])
-    entity = await client.get_entity(int(channel) if channel.lstrip("-").isdigit() else channel)
+    entity = await channel_entity(client, channel)
     username = getattr(entity, "username", None)
     tally, newest = Counter(), last_id
-    async for m in client.iter_messages(entity, min_id=last_id, limit=cfg["scan"]["max_posts_per_channel"]):
-        if m.date < since:
-            break
+    # Backfill newest first. Once a checkpoint exists, catch up oldest-first so
+    # a channel burst cannot silently skip posts above the bounded scan limit.
+    async for m in client.iter_messages(entity, min_id=last_id, limit=cfg["scan"]["max_posts_per_channel"], reverse=bool(last_id)):
         newest = max(newest, m.id)
+        if m.date < since:
+            if not last_id:
+                break
+            continue
         if not m.raw_text:
             continue
         link = f"https://t.me/{username}/{m.id}" if username else f"https://t.me/c/{entity.id}/{m.id}"
         tally[save(db, channel, m.id, m.date.isoformat(), link, m.raw_text, cfg["scan"]["usd_rate"]) or "rental"] += 1
+        db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
+                   (datetime.now(timezone.utc).isoformat(), channel, m.id))
+        if sum(tally.values()) % 100 == 0:
+            db.commit()            # do not hold the database while waiting for the next page from Telegram
     db.execute("INSERT OR REPLACE INTO progress VALUES (?, ?)", (channel, newest))
+    db.execute("INSERT OR REPLACE INTO source_health VALUES (?, ?)", (channel, datetime.now(timezone.utc).isoformat()))
     db.execute("INSERT OR IGNORE INTO tally VALUES (?, 0, 0)", (channel,))
     db.execute("UPDATE tally SET posts = posts + ?, rentals = rentals + ? WHERE channel = ?",
                (sum(tally.values()), tally["rental"], channel))
     db.commit()
     return tally
+
+
+async def refresh_channel(client, db, channel, cfg, limit=200):
+    """One bounded batch of old cached ads; refresh edited prices, hide removed ads.
+    No availability claim is made even when a Telegram message still exists.
+    """
+    since = (datetime.now(timezone.utc) - timedelta(days=cfg["scan"]["days"])).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    rows = db.execute("""SELECT * FROM listings WHERE channel=? AND posted>=?
+        AND unavailable=0 AND checked_at<? ORDER BY checked_at, posted DESC LIMIT ?""", (channel, since, cutoff, limit)).fetchall()
+    if not rows:
+        return
+    try:
+        entity = await channel_entity(client, channel)
+        messages = await client.get_messages(entity, ids=[r["msg_id"] for r in rows])
+    except (ValueError, ConnectionError, errors.RPCError):
+        return
+    if len(messages) != len(rows):
+        return  # do not mark unavailable on incomplete API responses
+    checked = datetime.now(timezone.utc).isoformat()
+    with db:
+        for row, msg in zip(rows, messages):
+            body = getattr(msg, "raw_text", None)
+            if body == row["text"]:
+                db.execute("UPDATE listings SET checked_at=? WHERE channel=? AND msg_id=?",
+                           (checked,channel,row["msg_id"]))
+            elif not body or parse(body, cfg["scan"]["usd_rate"]).skip:
+                db.execute("UPDATE listings SET unavailable=1, checked_at=? WHERE channel=? AND msg_id=?",
+                           (checked, channel, row["msg_id"]))
+            else:
+                db.execute("DELETE FROM listings WHERE channel=? AND msg_id=?", (channel,row["msg_id"]))
+                save(db, channel,row["msg_id"],row["posted"],row["link"],body,cfg["scan"]["usd_rate"])
+                db.execute("UPDATE listings SET sent=?, checked_at=? WHERE channel=? AND msg_id=?",
+                           (row["sent"],checked,channel,row["msg_id"]))
+
+
+async def check_posts(client, db, live, channel, ids):
+    """Answers the bot: which of these posts were deleted, or edited to say the flat is taken."""
+    try:
+        entity = await channel_entity(client, channel)
+        messages = await asyncio.wait_for(client.get_messages(entity, ids=ids), 8)
+    except (ValueError, OSError, errors.RPCError):
+        messages = []
+    if len(messages) != len(ids):
+        live.give_up(channel, ids)      # the bot then shows the post rather than hiding a good one
+        return
+    results = {}
+    for msg_id, message in zip(ids, messages):
+        body = getattr(message, "raw_text", None)
+        results[msg_id] = not body or bool(parse(body).skip)
+    live.answer(channel, results)
+    inside = db.in_transaction     # the scan may be in the middle of a write on this connection
+    db.executemany("UPDATE listings SET unavailable=1 WHERE channel=? AND msg_id=?",
+                   [(channel, i) for i, gone in results.items() if gone])
+    if not inside:
+        db.commit()
+
+
+async def answer_checks(client, db, live):
+    """Runs next to the scan, so a person never waits for the scan to finish."""
+    beat = 0
+    while True:
+        try:
+            if time.monotonic() - beat > 5:
+                live.heartbeat()
+                beat = time.monotonic()
+            questions = live.pending()
+            if questions:
+                await asyncio.gather(*(check_posts(client, db, live, c, ids) for c, ids in questions.items()))
+        except Exception as e:
+            print(f"  live check failed ({type(e).__name__})", flush=True)
+            await asyncio.sleep(2)
+        await asyncio.sleep(0.3)
+
+
+def undo(db):
+    """A failed channel must not leave a half-finished write that locks the database."""
+    if db is not None and db.in_transaction:
+        db.rollback()
 
 
 async def read_all(client, db, cfg, quiet=False):
@@ -248,12 +318,17 @@ async def read_all(client, db, cfg, quiet=False):
                 await asyncio.sleep(e.seconds + 5)
                 tally = await read_channel(client, db, channel, cfg)     # one more try, then skip it
             total += tally
+            await refresh_channel(client, db, channel, cfg)
             if not quiet:
                 print(f"  {channel}: {tally['rental']} rentals, {sum(tally.values()) - tally['rental']} other posts")
         except errors.FloodWaitError as e:
+            undo(db)
             print(f"  {channel}: skipped this round, Telegram asked for another {e.seconds}s")
             await asyncio.sleep(e.seconds + 5)
-        except (ValueError, ConnectionError, errors.RPCError) as e:
+        except (ValueError, OSError, sqlite3.OperationalError, errors.RPCError) as e:
+            undo(db)
+            if client:
+                client.__dict__.get("kvartira_entities", {}).pop(channel, None)      # renamed or closed: look it up again
             print(f"  {channel}: could not read ({type(e).__name__}). Check the name, or join it first.")
         await asyncio.sleep(random.uniform(1.5, 3.5))      # stay gentle on the account
     return total
@@ -277,7 +352,7 @@ async def still_there(client, db, found, limit):
             good.append(item)                             # could not check: better to show it
             continue
         if m is None or parse(m.raw_text or row["text"]).skip:
-            db.execute("UPDATE listings SET sent = 1 WHERE channel = ? AND msg_id = ?", (row["channel"], row["msg_id"]))
+            db.execute("UPDATE listings SET sent = 1, unavailable = 1 WHERE channel = ? AND msg_id = ?", (row["channel"], row["msg_id"]))
             gone += 1
         else:
             good.append(item)
@@ -437,8 +512,22 @@ async def run(mode, cfg, db):
             await find(client, cfg, HERE / "channels_found.csv")
             return
         rate = cfg["scan"]["usd_rate"]
-        if changed(db, "parser", [PARSER_VERSION, rate]):
-            print(f"New rules or dollar rate: read {read_again(db, rate)} saved posts again")
+        marker = json.dumps([PARSER_VERSION, rate], sort_keys=True, ensure_ascii=False)
+        stored = db.execute("SELECT value FROM settings WHERE key='parser'").fetchone()
+        if not stored or stored["value"] != marker:
+            print(f"New rules or dollar rate: read {read_again(db, rate, cfg['scan']['days'] if os.getenv('BOT_TOKEN') else None)} saved posts again")
+            # Commit the marker only after reprocessing succeeds.
+            changed(db, "parser", [PARSER_VERSION, rate])
+        if mode == "watch" and os.getenv("BOT_TOKEN") and not cfg["scan"].get("notify_owner", False):
+            print("Kalit index-only reader; no personal Saved Messages", flush=True)
+            checks = asyncio.create_task(answer_checks(client, db, LiveChecks(DATA / "live.db")))  # noqa: F841 keeps it alive
+            while True:
+                started = time.monotonic()
+                await read_all(client, db, cfg, quiet=True)
+                if not client.is_connected():       # telethon gave up reconnecting: a fresh process fixes it
+                    raise SystemExit("Telegram connection lost, restarting the reader")
+                print(f"Source scan completed in {time.monotonic() - started:.0f}s", flush=True)
+                await asyncio.sleep(cfg["scan"]["check_every_minutes"] * 60)
         new_search = changed(db, "filter", cfg["filter"])
         if new_search:
             db.execute("UPDATE listings SET sent = 0")      # a flat skipped by the old search may fit the new one
@@ -498,3 +587,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

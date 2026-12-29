@@ -6,3 +6,8 @@ channels_found.csv
 .venv/
 session.txt
 login.json
+
+bot.db*
+*.db-wal
+*.db-shm
+.pytest_cache/

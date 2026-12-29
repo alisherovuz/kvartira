@@ -62,3 +62,53 @@ Start command: `DATA_DIR=/data .venv/bin/python -u main.py watch`, with a disk a
 3. When the log says "Logged in", delete `TG_CODE` and `TG_PASSWORD`.
 
 The log always says what it is waiting for. To cancel the login: Telegram > Settings > Devices > Kvartira server.
+
+
+## Public research bot: @kalitapp
+
+The optional `bot.py` worker adds Uzbek/Russian onboarding, consent, per-user
+a guided filter wizard, one editable result card with Next/Previous and original public-post links, and research
+feedback buttons. Contacts and full post text stay out of bot replies. The reader's
+Saved Messages flow remains available independently.
+
+See [DEPLOY.md](DEPLOY.md) for the existing LivOps service cutover, required secrets,
+participant restrictions, live checks, limits and rollback. Run `worker.py` to start
+both the reader and bot against the same persistent disk. `bot.py` uses the Bot API
+and does not open your personal Telegram session.
+
+Bot commands: `/start`, `/search`, `/budget 300 500`, `/lang`, `/privacy`, `/delete`,
+`/id`; `/stats` is restricted to `BOT_ADMIN_IDS`. Public access is enabled when
+`BOT_ALLOWED_USER_IDS` is empty. A participant must agree before using the search.
+
+### Kalit v2 (December 26, 2026)
+
+Language → apartment search → district(s) → room count(s) → budget → confirmation
+→ one editable result card. The reader maintains a rolling index instead of scanning
+all sources again for each user. The currency reference is configured in `config.toml`.
+See [LANGUAGE.md](LANGUAGE.md) for the language test matrix, limitations, and rollout
+quality gates. No external AI API is called.
+
+### Kalit v3 — simpler flow and admin analytics
+
+One tap advances district and room choices; 4+ covers larger flats, a short set of
+budget presets includes the popular $300–500 range, and users can type another
+range directly. After confirmation, one result message is edited in place. Existing
+users and the current Telegram session are retained. Admins listed in
+`BOT_ADMIN_IDS` see the private `/admin` overview and search-demand breakdown.
+Analytics are local and retained for 30 days, with deletion support.
+
+Run `python -m unittest test_bot test_worker -q` plus `python test_kvartira.py`.
+
+### Claude API — private multilingual QA
+
+Set `ANTHROPIC_API_KEY` as a hosting secret; optional `ANTHROPIC_MODEL` defaults
+to `claude-sonnet-5-6`. Authorized admins can open `/claude` or the **Claude API**
+button in `/admin` and run a real Messages API request against eight invented
+Uzbek Latin, Cyrillic, Russian and English rental examples, comparing exact
+expected fields with the existing local parser. The public search never sends
+Telegram data or user messages to Claude; this is synthetic QA, not a claim of
+Claude-powered live results. The diagnostic runs in the background and fails
+safely if the key, model, API or JSON response is invalid.
+
+Terminal alternative: `python claude_api.py`. Offline test:
+`python -m unittest test_claude_api -q` (no network or key required).
