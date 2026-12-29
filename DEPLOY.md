@@ -155,6 +155,13 @@ Public search is streamlined: select a district (optional multi-district choice)
 tap one of four room choices, choose a budget range or type your own,
 and confirm. Technical monitoring and advanced details are not on the result card.
 
+### Notifications
+
+Every ID in `BOT_ADMIN_IDS` gets a private message for each new user and each search:
+districts, rooms, budget and how many options were found. People appear as the last
+four digits of their Telegram ID, never a name or username, and the welcome text says
+the team sees searches. The admin must have pressed `/start` in the bot once.
+
 ## Optional Anthropic diagnostic
 
 Set `ANTHROPIC_API_KEY` as a **secret**, and optionally `ANTHROPIC_MODEL`.

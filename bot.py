@@ -108,8 +108,8 @@ FLOW = {
 }
 TEXT["uz"]["open"] = "Asl e’lonni ochish"
 TEXT["ru"]["open"] = "Открыть объявление"
-TEXT["uz"]["welcome"] = "🔑 Kalit — Toshkentda kvartira topamiz.\n\nQidiruv sozlamalari, Telegram ID, foydalanish va qidiruv statistikasi 30 kun saqlanadi. Ma’lumotlaringizni /delete orqali o‘chirishingiz mumkin. Davom etishga rozimisiz?"
-TEXT["ru"]["welcome"] = "🔑 Kalit — поиск квартиры в Ташкенте.\n\nНастройки, Telegram ID и статистика использования и поиска хранятся 30 дней. Удалить свои данные можно через /delete. Согласны продолжить?"
+TEXT["uz"]["welcome"] = "🔑 Kalit — Toshkentda kvartira topamiz.\n\nQidiruv sozlamalari, Telegram ID, foydalanish va qidiruv statistikasi 30 kun saqlanadi. Qidiruvlaringizni (tuman, xona, budjet) ismingizsiz bot jamoasi ko‘radi. Ma’lumotlaringizni /delete orqali o‘chirishingiz mumkin. Davom etishga rozimisiz?"
+TEXT["ru"]["welcome"] = "🔑 Kalit — поиск квартиры в Ташкенте.\n\nНастройки, Telegram ID и статистика использования и поиска хранятся 30 дней. Ваши запросы (район, комнаты, бюджет) без имени видит команда бота. Удалить свои данные можно через /delete. Согласны продолжить?"
 TEXT["uz"]["invalid_budget"] = "Budjetni to‘g‘ri yozing, masalan: 300–500."
 TEXT["ru"]["invalid_budget"] = "Введите бюджет, например: 300–500."
 
@@ -276,6 +276,7 @@ class Bot:
         ''')
         self.analytics = Analytics(self.db)
         self.claude_audit = ClaudeAudit()
+        self.notify = lambda text: None                 # main() connects it to the admins
         self.last_cleanup = 0
         self.recent = {}
         self.next_send = {}
@@ -368,10 +369,22 @@ class Bot:
             self.render(uid, summary, [[button(w["go"], "go")], [button(w["edit"], "district")]], mid)
 
     @staticmethod
+    def tail(uid):
+        """Enough to tell people apart in notifications, without a name, username or full Telegram ID."""
+        return f"…{str(uid)[-4:]}"
+
+    def notify_search(self, uid, filters, outcome):
+        rooms = "4+" if filters["rooms"] == list(range(4,10)) else ", ".join(map(str, filters["rooms"]))
+        self.notify(f"🔎 Search by {self.tail(uid)}\n📍 {', '.join(filters['districts'])}\n🏠 {rooms} rooms\n"
+                    f"💵 {self.budget_text('en', filters)}\n{outcome}")
+
+    @staticmethod
     def budget_text(lang, filters):
         lo, hi = filters["price_min_usd"], filters["price_max_usd"]
         if hi == 100000:
             return f"${lo}+" 
+        if lo == 0 and lang == "en":
+            return f"up to ${hi}"
         if lo == 0:
             return f"До ${hi}" if lang == "ru" else f"${hi} gacha"
         return f"${lo}–{hi}"
@@ -530,6 +543,8 @@ class Bot:
                     now = time.time()
                     self.db.execute("INSERT INTO users(id,lang,filters,touched,joined) VALUES(?,?,?,?,?)",(uid,lang,json.dumps(filters),now,now))
                     self.analytics.touch(uid,now)
+                total = self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                self.notify(f"🆕 New user {self.tail(uid)} · {lang.upper()}\nUsers now: {total}")
                 self.show_step(uid,lang,filters,"district",mid)
             else:
                 self.render(uid,"🔑 Kalit\nTilni tanlang / Выберите язык",[[button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)
@@ -601,6 +616,7 @@ class Bot:
                 if getattr(self.index, "sources", None) == 0 and not getattr(self.index, "rows", []):
                     with self.db:
                         self.analytics.search(uid,event_id,"error",0,round((time.monotonic()-started)*1000),filters)
+                    self.notify_search(uid,filters,"⚠️ Search failed: no listings loaded yet")
                     self.render(uid,t["waiting"],[[button(w["retry"],"go"),button(w["edit"],"district")]],mid)
                     return
                 hidden = {json.loads(r[0])["link"] for r in self.db.execute(
@@ -609,6 +625,7 @@ class Bot:
             except sqlite3.Error:
                 with self.db:
                     self.analytics.search(uid,event_id,"error",0,round((time.monotonic()-started)*1000),filters)
+                self.notify_search(uid,filters,"⚠️ Search failed: listings database not ready")
                 self.render(uid,t["waiting"],[[button(w["retry"],"go"),button(w["edit"],"district")]],mid); return
             batch=uuid.uuid4().hex[:12]
             with self.db:
@@ -624,6 +641,8 @@ class Bot:
                 self.page(uid,lang,batch,0,mid)
             else:
                 self.render(uid,w["no_results"],[[button(w["edit"],"district"),button(w["retry"],"go")]],mid)
+            count = f"{len(found)}{'+' if len(found) >= RESULT_LIMIT else ''}"
+            self.notify_search(uid,filters,f"✅ {count} options found" if found else "❌ Nothing found")
             return
         elif action.startswith("page:"):
             parts=action.split(":")
@@ -750,6 +769,53 @@ class Pool:
             thread.join(max(0, deadline - time.monotonic()))
 
 
+class Notifier:
+    """Messages the admins from its own thread, so nobody waits for it and its failures touch no one else."""
+    def __init__(self, api, admins):
+        self.api, self.admins = api, sorted(admins)
+        self.inbox = queue.Queue(maxsize=500)
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        self.thread.start()
+
+    def send(self, text):
+        if self.admins:
+            try:
+                self.inbox.put_nowait(text)
+            except queue.Full:
+                LOG.warning("Notification dropped: too many waiting")
+
+    def work(self):
+        while True:
+            text = self.inbox.get()
+            if text is None:
+                return
+            for admin in self.admins:
+                self.deliver(admin, text)
+            time.sleep(1.1)             # Telegram allows about one message a second to one chat
+
+    def deliver(self, admin, text):
+        for attempt in range(3):
+            try:
+                self.api.call("sendMessage", chat_id=admin, text=text)
+                return
+            except APIError as error:
+                if error.code in (400, 401, 403, 404):
+                    LOG.warning("Admin notification refused: status %s (has the admin pressed /start?)", error.code)
+                    return
+                time.sleep(min(error.retry_after, 60))
+            except Exception as error:
+                report(error)
+                return
+        LOG.warning("Admin notification dropped after 3 tries")
+
+    def close(self, seconds=3):
+        try:
+            self.inbox.put_nowait(None)
+        except queue.Full:
+            return
+        self.thread.join(seconds)
+
+
 def ids(value):
     if not value.strip():
         return set()
@@ -785,9 +851,13 @@ def main():
         allowed, admins = ids(os.getenv("BOT_ALLOWED_USER_IDS", "")), ids(os.getenv("BOT_ADMIN_IDS", ""))
         app = Bot(api, data / "bot.db", index, cfg, allowed, admins)
 
+        notifier = Notifier(api, admins)
+        LOG.info("New users and searches are reported to %s admin(s)", len(admins))
+
         def make():
             worker = Bot(api, data / "bot.db", index, cfg, allowed, admins)
             worker.claude_audit = app.claude_audit
+            worker.notify = notifier.send
             return worker
 
         pool = Pool(make)
@@ -796,7 +866,8 @@ def main():
         try:
             app.poll(pool)
         finally:
-            pool.close()
+            pool.close(6)
+            notifier.close(2)
     except APIError as error:
         raise SystemExit(f"Bot startup failed: Telegram status {error.code}.") from None
     except KeyboardInterrupt:

@@ -361,6 +361,37 @@ class BotTests(unittest.TestCase):
         self.assertIn("Qaysi tumandan", last()[0])
         self.assertEqual(self.app.analytics.totals()["attempts"], 0)
 
+    def test_admin_hears_about_new_users_and_searches(self):
+        notes = []
+        self.app.notify = notes.append
+        self.consent(777123456)
+        self.assertEqual(notes, ["🆕 New user …3456 · UZ\nUsers now: 1"])
+        self.consent(777123456)                          # not new any more
+        self.assertEqual(len(notes), 1)
+        self.search(777123456)
+        self.assertEqual(notes[1], "🔎 Search by …3456\n📍 Shayxontohur\n🏠 2 rooms\n💵 $300–500\n✅ 5 options found")
+        self.send(777123456, action="new")
+        for action in ("d:0", "r:4plus", "b:0:300", "go"):
+            self.send(777123456, action=action)
+        self.assertEqual(notes[2], "🔎 Search by …3456\n📍 Bektemir\n🏠 4+ rooms\n💵 up to $300\n❌ Nothing found")
+        self.assertEqual(len(notes), 3)
+        self.assertNotIn("777123456", "".join(notes))
+
+    def test_notifier_reaches_every_admin_and_survives_refusal(self):
+        sent = []
+
+        class API:
+            def call(self, method, **params):
+                if params["chat_id"] == 5:
+                    raise bot.APIError(403)
+                sent.append((params["chat_id"], params["text"]))
+        notifier = bot.Notifier(API(), {5, 9})
+        notifier.send("a")
+        notifier.send("b")
+        notifier.close(5)
+        self.assertEqual(sent, [(9, "a"), (9, "b")])
+        self.assertFalse(notifier.thread.is_alive())
+
     def test_4_plus_and_high_budget(self):
         self.consent()
         self.send(action="d:0")
