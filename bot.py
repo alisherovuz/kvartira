@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-from analytics import Analytics
+from analytics import FOUR_PLUS, Analytics, room_names
 from claude_api import ClaudeAudit, format_audit
 from core import PARSER_VERSION, flats_per_phone, judge, matches, same_flat
 from live import LiveChecks
@@ -73,7 +73,7 @@ FLOW = {
     "uz": {
         "home":"🔑 Toshkentda kvartira qidiryapsizmi?", "find":"🏠 Kvartira izlash", "saved":"Avvalgi qidiruv",
         "district":"📍 Qaysi tumandan kvartira izlaymiz?",
-        "rooms":"🏠 Necha xona kerak?",
+        "rooms":"🏠 Necha xona kerak? Bir nechtasini tanlash mumkin.",
         "budget":"💵 Oylik budjetingiz qancha?\n\nBoshqa summa bo‘lsa, yozing: 300–500",
         "custom":"Boshqa budjet", "custom_prompt":"Oylik budjetingizni dollarda yozing. Masalan: 300–500",
         "continue":"Davom etish →", "back":"← Orqaga", "confirm":"Hammasi to‘g‘rimi?",
@@ -91,7 +91,7 @@ FLOW = {
     "ru": {
         "home":"🔑 Ищете квартиру в Ташкенте?", "find":"🏠 Найти квартиру", "saved":"Последний поиск",
         "district":"📍 В каком районе ищем квартиру?",
-        "rooms":"🏠 Сколько комнат нужно?",
+        "rooms":"🏠 Сколько комнат нужно? Можно выбрать несколько.",
         "budget":"💵 Какой бюджет на месяц?\n\nИли напишите свой: 300–500",
         "custom":"Другой бюджет", "custom_prompt":"Напишите бюджет в долларах за месяц. Например: 300–500",
         "continue":"Далее →", "back":"← Назад", "confirm":"Всё верно?",
@@ -356,15 +356,16 @@ class Bot:
                 keyboard.append([button(w["multi"], "district_multi"), back])
             self.render(uid, w["multi_prompt"] if multi else w["district"], keyboard, mid)
         elif step == "rooms":
-            self.render(uid, w["rooms"], [[button("1", "r:1"), button("2", "r:2"), button("3", "r:3"), button("4+", "r:4plus")],
-                        [back]], mid)
+            picked = room_names(filters["rooms"])
+            self.render(uid, w["rooms"], [
+                [button(("✓ " if name in picked else "") + name, "r:" + name.replace("+", "plus")) for name in ("1", "2", "3", "4+")],
+                [back] + ([button(w["continue"], "budget")] if picked else [])], mid)
         elif step in ("budget", "custom"):
             self.render(uid, w["budget"], [[button(w["upto"], "b:0:300"), button("$300–500", "b:300:500")],
                         [button("$500–800", "b:500:800"), button(w["high"], "b:800:100000")], [back]], mid)
         elif step == "confirm":
             districts = [DISTRICT_LABELS[lang][list(DISTRICTS).index(d)] for d in filters["districts"] if d in DISTRICTS]
-            rooms = sorted(filters["rooms"])
-            room_text = "4+" if rooms == list(range(4,10)) else ", ".join(map(str,rooms))
+            room_text = ", ".join(room_names(filters["rooms"]))
             budget = self.budget_text(lang, filters)
             summary = (w["confirm"] + "\n\n📍 " + ", ".join(districts) +
                        "\n🏠 " + room_text + " " + t["room_word"] + "\n💵 " + budget)
@@ -376,7 +377,7 @@ class Bot:
         return f"…{str(uid)[-4:]}"
 
     def notify_search(self, uid, filters, outcome):
-        rooms = "4+" if filters["rooms"] == list(range(4,10)) else ", ".join(map(str, filters["rooms"]))
+        rooms = ", ".join(room_names(filters["rooms"]))
         self.notify(f"🔎 Search by {self.tail(uid)}\n📍 {', '.join(filters['districts'])}\n🏠 {rooms} rooms\n"
                     f"💵 {self.budget_text('en', filters)}\n{outcome}")
 
@@ -615,11 +616,10 @@ class Bot:
             if step != "rooms":
                 return
             v=action[2:]
-            if v=="4plus": filters["rooms"]=list(range(4,10))
-            elif v in "123456789" and len(v)==1:
-                filters["rooms"]=[int(v)]
-            else: return
-            step="budget"
+            if v not in ("1","2","3","4plus"): return
+            tapped=set(FOUR_PLUS if v=="4plus" else [int(v)])
+            chosen=set(filters["rooms"])
+            filters["rooms"]=sorted(chosen-tapped if tapped<=chosen else chosen|tapped)
         elif action.startswith("b:") or command=="/budget" or (step in ("budget","custom") and not cb and text and not command.startswith("/")):
             if action.startswith("b:") and step not in ("budget","custom"):
                 return

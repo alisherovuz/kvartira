@@ -71,6 +71,7 @@ class BotTests(unittest.TestCase):
         self.send(uid, text="/search")
         self.send(uid, action="d:6")
         self.send(uid, action="r:2")
+        self.send(uid, action="budget")
         self.send(uid, action="b:300:500")
         self.send(uid, action="go")
 
@@ -280,6 +281,7 @@ class BotTests(unittest.TestCase):
         self.send(action="d:6")
         self.send(action="rooms")
         self.send(action="r:2")
+        self.send(action="budget")
         self.send(text="300 – 500")
         filters = json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
         self.assertEqual(filters["districts"], ["Bektemir", "Shayxontohur"])
@@ -299,6 +301,7 @@ class BotTests(unittest.TestCase):
         self.consent()
         self.send(action="d:6")
         self.send(action="r:2")
+        self.send(action="budget")
         self.send(action="custom")
         self.send(text="-300 500")
         self.assertIn("300–500", self.messages()[-1]["text"])
@@ -312,6 +315,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual([b["text"] for b in keyboard[0]], ["1","2","3","4+"])
         self.assertEqual(sum(len(r) for r in keyboard),5)
         self.send(action="r:2")
+        self.send(action="budget")
         self.assertIn("Oylik budjet", self.messages()[-1]["text"])
         keyboard = self.messages()[-1]["reply_markup"]["inline_keyboard"]
         self.assertEqual(sum(len(r) for r in keyboard),5)
@@ -330,6 +334,7 @@ class BotTests(unittest.TestCase):
         self.send(action="d:6")
         self.send(action="d:0")
         self.send(action="r:2")
+        self.send(action="budget")
         self.send(action="r:1")
         filters=json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
         self.assertEqual(filters["districts"],["Shayxontohur"])
@@ -371,7 +376,7 @@ class BotTests(unittest.TestCase):
         self.search(777123456)
         self.assertEqual(notes[1], "🔎 Search by …3456\n📍 Shayxontohur\n🏠 2 rooms\n💵 $300–500\n✅ 5 options found")
         self.send(777123456, action="new")
-        for action in ("d:0", "r:4plus", "b:0:300", "go"):
+        for action in ("d:0", "r:4plus", "budget", "b:0:300", "go"):
             self.send(777123456, action=action)
         self.assertEqual(notes[2], "🔎 Search by …3456\n📍 Bektemir\n🏠 4+ rooms\n💵 up to $300\n❌ Nothing found")
         self.assertEqual(len(notes), 3)
@@ -462,10 +467,33 @@ class BotTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1)
         self.assertIn("1/5", self.messages()[-1]["text"])
 
+    def test_several_room_counts(self):
+        def buttons():
+            return [b["text"] for row in self.messages()[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        notes = []
+        self.consent()
+        self.app.notify = notes.append
+        self.send(action="d:6")
+        self.assertEqual(buttons(), ["1", "2", "3", "4+", "← Orqaga"])       # nothing ticked: no Continue
+        self.send(action="r:1")
+        self.send(action="r:2")
+        self.assertEqual(buttons(), ["✓ 1", "✓ 2", "3", "4+", "← Orqaga", "Davom etish →"])
+        self.send(action="r:4plus")
+        self.send(action="r:4plus")                                          # a second tap takes it off
+        self.assertEqual(buttons()[:4], ["✓ 1", "✓ 2", "3", "4+"])
+        self.send(action="budget")
+        self.send(action="b:300:500")
+        self.assertIn("1, 2", self.messages()[-1]["text"])
+        self.send(action="go")
+        self.assertIn("🏠 1, 2 rooms", notes[0])
+        self.assertIn("1/5", self.messages()[-1]["text"])
+        self.assertEqual(bot.room_names([1, 2, 4, 5, 6, 7, 8, 9]), ["1", "2", "4+"])
+
     def test_4_plus_and_high_budget(self):
         self.consent()
         self.send(action="d:0")
         self.send(action="r:4plus")
+        self.send(action="budget")
         self.send(action="b:800:100000")
         f=json.loads(self.app.db.execute("SELECT filters FROM users").fetchone()[0])
         self.assertEqual(f["rooms"],list(range(4,10)))
@@ -614,7 +642,7 @@ class BotTests(unittest.TestCase):
     def test_real_bots_share_the_state_database_between_threads(self):
         pool = bot.Pool(lambda: bot.Bot(self.api, self.path / "bot.db", self.index, self.cfg))
         for uid in range(1, 21):
-            for action in ("agree:uz", "d:6", "r:2", "b:300:500", "go"):
+            for action in ("agree:uz", "d:6", "r:2", "budget", "b:300:500", "go"):
                 sender = {"id": uid}
                 pool.submit({"update_id": 1, "callback_query": {"id": "c", "from": sender, "data": action,
                              "message": {"message_id": 1, "chat": {"id": uid, "type": "private"}}}})

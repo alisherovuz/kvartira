@@ -8,6 +8,15 @@ TZ = timezone(timedelta(hours=5), "Tashkent")
 RETENTION = 30
 
 
+FOUR_PLUS = list(range(4, 10))
+
+
+def room_names(rooms):
+    """[1, 2, 4, 5, 6, 7, 8, 9] becomes ["1", "2", "4+"]: what people tapped, not how it is stored."""
+    whole = set(FOUR_PLUS) <= set(rooms)
+    return [str(r) for r in sorted(rooms) if not (whole and r >= 4)] + (["4+"] if whole else [])
+
+
 def day_at(stamp=None):
     return datetime.fromtimestamp(time.time() if stamp is None else stamp, TZ).date().isoformat()
 
@@ -47,9 +56,7 @@ class Analytics:
     def search(self, uid, event_id, status, results, duration_ms, filters=None, stamp=None):
         filters = filters or {}
         districts = filters.get("districts") or ["All districts"]
-        rooms = filters.get("rooms") or ["Any"]
-        if rooms == list(range(4,10)):
-            rooms = ["4+"]
+        rooms = room_names(filters.get("rooms") or []) or ["Any"]
         lo, hi = filters.get("price_min_usd"), filters.get("price_max_usd")
         budget = "" if lo is None or hi is None else (f"${lo}+" if hi==100000 else f"${lo}–{hi}")
         self.db.execute("""INSERT OR IGNORE INTO search_events
