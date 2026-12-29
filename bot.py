@@ -109,8 +109,8 @@ FLOW = {
 }
 TEXT["uz"]["open"] = "Asl e’lonni ochish"
 TEXT["ru"]["open"] = "Открыть объявление"
-TEXT["uz"]["welcome"] = "🔑 Kalit — Toshkentda kvartira topamiz.\n\nQidiruv sozlamalari, Telegram ID, foydalanish va qidiruv statistikasi 30 kun saqlanadi. Qidiruvlaringizni (tuman, xona, budjet) ismingizsiz bot jamoasi ko‘radi. Ma’lumotlaringizni /delete orqali o‘chirishingiz mumkin. Davom etishga rozimisiz?"
-TEXT["ru"]["welcome"] = "🔑 Kalit — поиск квартиры в Ташкенте.\n\nНастройки, Telegram ID и статистика использования и поиска хранятся 30 дней. Ваши запросы (район, комнаты, бюджет) без имени видит команда бота. Удалить свои данные можно через /delete. Согласны продолжить?"
+TEXT["uz"]["welcome"] = "🔑 Kalit — Toshkentda kvartira topamiz.\n\nIsmingiz, username, Telegram ID, qidiruv sozlamalari va foydalanish statistikasi oxirgi foydalanishdan keyin 30 kun saqlanadi. Bot jamoasi ismingiz, username va qidiruvlaringizni (tuman, xona, budjet) ko‘radi. Ma’lumotlaringizni /delete orqali o‘chirishingiz mumkin. Davom etishga rozimisiz?"
+TEXT["ru"]["welcome"] = "🔑 Kalit — поиск квартиры в Ташкенте.\n\nИмя, username, Telegram ID, настройки и статистика использования хранятся 30 дней после последнего использования. Команда бота видит ваше имя, username и запросы (район, комнаты, бюджет). Удалить свои данные можно через /delete. Согласны продолжить?"
 TEXT["uz"]["invalid_budget"] = "Budjetni to‘g‘ri yozing, masalan: 300–500."
 TEXT["ru"]["invalid_budget"] = "Введите бюджет, например: 300–500."
 
@@ -278,6 +278,11 @@ class Bot:
         self.analytics = Analytics(self.db)
         self.claude_audit = ClaudeAudit()
         self.live = None                                # main() sets it: asks Telegram if a post still exists
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(users)")}
+        for field in ("name", "username"):
+            if field not in columns:
+                self.db.execute(f"ALTER TABLE users ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+        self.db.commit()
         self.notify = lambda text: None                 # main() connects it to the admins
         self.last_cleanup = 0
         self.recent = {}
@@ -371,14 +376,15 @@ class Bot:
                        "\n🏠 " + room_text + " " + t["room_word"] + "\n💵 " + budget)
             self.render(uid, summary, [[button(w["go"], "go")], [button(w["edit"], "district")]], mid)
 
-    @staticmethod
-    def tail(uid):
-        """Enough to tell people apart in notifications, without a name, username or full Telegram ID."""
-        return f"…{str(uid)[-4:]}"
+    def who(self, uid):
+        """Name and username for people who agreed to share them; only the end of the ID for those who joined before."""
+        row = self.db.execute("SELECT name, username FROM users WHERE id=?", (uid,)).fetchone()
+        known = [row["name"], "@" + row["username"] if row["username"] else ""] if row else []
+        return " · ".join([k for k in known if k] + [f"…{str(uid)[-4:]}"])
 
     def notify_search(self, uid, filters, outcome):
         rooms = ", ".join(room_names(filters["rooms"]))
-        self.notify(f"🔎 Search by {self.tail(uid)}\n📍 {', '.join(filters['districts'])}\n🏠 {rooms} rooms\n"
+        self.notify(f"🔎 Search by {self.who(uid)}\n📍 {', '.join(filters['districts'])}\n🏠 {rooms} rooms\n"
                     f"💵 {self.budget_text('en', filters)}\n{outcome}")
 
     @staticmethod
@@ -559,19 +565,26 @@ class Bot:
                     self.analytics.touch(uid)
                 self.show_step(uid,lang,json.loads(user["filters"]),"home",mid)
             else:
-                self.render(uid,t["welcome"],[[button(t["agree"], "agree:"+lang)], [button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)
+                self.render(uid,t["welcome"],[[button(t["agree"], "agree2:"+lang)], [button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)
             return
         if not user:
             if action.startswith("agree:") and action[6:] in TEXT:
+                # A button under the older text, which promised no names: show the current text first.
                 lang = action[6:]
+                t = TEXT[lang]
+                self.render(uid,t["welcome"],[[button(t["agree"], "agree2:"+lang)], [button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)
+            elif action.startswith("agree2:") and action[7:] in TEXT:
+                lang = action[7:]
+                name = " ".join(f"{sender.get('first_name') or ''} {sender.get('last_name') or ''}".split())[:80]
                 filters = copy.deepcopy(self.cfg["filter"])
                 filters.update(districts=[],rooms=[],whole_flat_only=True,skip_unknown_district=True,for_whom="",hide_maklers=False)
                 with self.db:
                     now = time.time()
-                    self.db.execute("INSERT INTO users(id,lang,filters,touched,joined) VALUES(?,?,?,?,?)",(uid,lang,json.dumps(filters),now,now))
+                    self.db.execute("INSERT INTO users(id,lang,filters,touched,joined,name,username) VALUES(?,?,?,?,?,?,?)",
+                                    (uid,lang,json.dumps(filters),now,now,name,sender.get("username") or ""))
                     self.analytics.touch(uid,now)
                 total = self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-                self.notify(f"🆕 New user {self.tail(uid)} · {lang.upper()}\nUsers now: {total}")
+                self.notify(f"🆕 New user: {self.who(uid)}\nLanguage: {lang.upper()}\nUsers now: {total}")
                 self.show_step(uid,lang,filters,"district",mid)
             else:
                 self.render(uid,"🔑 Kalit\nTilni tanlang / Выберите язык",[[button("O‘zbekcha","language:uz"),button("Русский","language:ru")]],mid)

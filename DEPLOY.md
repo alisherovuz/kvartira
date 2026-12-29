@@ -165,9 +165,10 @@ Each scan also rechecks up to 200 saved posts per channel.
 ### Notifications
 
 Every ID in `BOT_ADMIN_IDS` gets a private message for each new user and each search:
-districts, rooms, budget and how many options were found. People appear as the last
-four digits of their Telegram ID, never a name or username, and the welcome text says
-the team sees searches. The admin must have pressed `/start` in the bot once.
+districts, rooms, budget and how many options were found. People who joined after the
+welcome text started to say so appear with their Telegram name and username; earlier
+users only as the last four digits of their ID. Names live in `users` and go with it:
+on `/delete`, or 30 days after the last use. The admin must have pressed `/start` in the bot once.
 
 ## Optional Anthropic diagnostic
 

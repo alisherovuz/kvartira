@@ -54,7 +54,7 @@ class BotTests(unittest.TestCase):
 
     def send(self, uid=1, text=None, action=None, **kwargs):
         message = {"message_id": 42, "chat": {"id": uid, "type": kwargs.get("chat_type", "private")},
-                   "from": {"id": uid, "language_code": kwargs.get("language", "uz")}, "text": text or ""}
+                   "from": {"id": uid, "language_code": kwargs.get("language", "uz"), **kwargs.get("person", {})}, "text": text or ""}
         update = {"update_id": 100, "message": message}
         if action:
             update = {"update_id": 100, "callback_query": {"id": "cb", "from": message["from"], "message": message, "data": action}}
@@ -62,7 +62,7 @@ class BotTests(unittest.TestCase):
 
     def consent(self, uid=1):
         self.send(uid, action="language:uz")
-        self.send(uid, action="agree:uz")
+        self.send(uid, action="agree2:uz")
 
     def messages(self):
         return [params for method, params in self.api.calls if method in ("sendMessage", "editMessageText")]
@@ -370,7 +370,7 @@ class BotTests(unittest.TestCase):
         notes = []
         self.app.notify = notes.append
         self.consent(777123456)
-        self.assertEqual(notes, ["🆕 New user …3456 · UZ\nUsers now: 1"])
+        self.assertEqual(notes, ["🆕 New user: …3456\nLanguage: UZ\nUsers now: 1"])
         self.consent(777123456)                          # not new any more
         self.assertEqual(len(notes), 1)
         self.search(777123456)
@@ -466,6 +466,34 @@ class BotTests(unittest.TestCase):
         self.search()
         self.assertLess(time.monotonic() - started, 1)
         self.assertIn("1/5", self.messages()[-1]["text"])
+
+    def test_names_only_after_the_new_consent_and_gone_after_delete(self):
+        notes, person = [], {"first_name": "Ali ", "last_name": "Valiyev", "username": "ali_v"}
+        self.app.notify = notes.append
+        self.send(5551234, action="agree:uz", person=person)           # button under the old text
+        self.assertEqual(notes, [])
+        self.assertIn("username", self.messages()[-1]["text"])
+        self.assertEqual(self.app.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+        self.send(5551234, action="agree2:uz", person=person)
+        self.assertEqual(notes, ["🆕 New user: Ali Valiyev · @ali_v · …1234\nLanguage: UZ\nUsers now: 1"])
+        self.search(5551234)
+        self.assertTrue(notes[1].startswith("🔎 Search by Ali Valiyev · @ali_v · …1234\n"))
+        self.send(5551234, text="/delete")
+        self.assertNotIn(b"ali_v", b"".join(str(tuple(r)).encode() for r in self.app.db.execute("SELECT * FROM users")))
+        # Joined before names were collected: stays anonymous
+        with self.app.db:
+            self.app.db.execute("INSERT INTO users(id,lang,filters,touched) VALUES(98765,'uz','{}',0)")
+        self.assertEqual(self.app.who(98765), "…8765")
+
+    def test_old_user_table_gets_the_new_columns(self):
+        path = self.path / "old.db"
+        db = bot.sqlite3.connect(path)
+        db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, lang TEXT NOT NULL, filters TEXT NOT NULL,"
+                   " touched REAL NOT NULL, searches INTEGER NOT NULL DEFAULT 0)")
+        db.execute("INSERT INTO users(id,lang,filters,touched) VALUES(12345,'uz','{}',9e9)")
+        db.commit(); db.close()
+        for _ in range(2):
+            self.assertEqual(bot.Bot(self.api, path, self.index, self.cfg).who(12345), "…2345")
 
     def test_several_room_counts(self):
         def buttons():
@@ -642,7 +670,7 @@ class BotTests(unittest.TestCase):
     def test_real_bots_share_the_state_database_between_threads(self):
         pool = bot.Pool(lambda: bot.Bot(self.api, self.path / "bot.db", self.index, self.cfg))
         for uid in range(1, 21):
-            for action in ("agree:uz", "d:6", "r:2", "budget", "b:300:500", "go"):
+            for action in ("agree2:uz", "d:6", "r:2", "budget", "b:300:500", "go"):
                 sender = {"id": uid}
                 pool.submit({"update_id": 1, "callback_query": {"id": "c", "from": sender, "data": action,
                              "message": {"message_id": 1, "chat": {"id": uid, "type": "private"}}}})
